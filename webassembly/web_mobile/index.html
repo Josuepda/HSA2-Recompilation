@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Hitman 2: Silent Assassin — HSA2</title>
+  <link rel="stylesheet" href="style.css?v=5" />
+</head>
+<body>
+  <div id="launcher-panel" class="launcher-app">
+    <div class="launcher-bg"></div>
+    <div class="launcher-content">
+      <div class="launcher-brand">
+        <img src="icon.png" alt="HSA2" class="brand-icon" />
+        <div class="brand-text">
+          <h1>Hitman 2: Silent Assassin</h1>
+          <p class="sub">HSA2 Recomp &bull; WebGL 2.0 &bull; BYOG</p>
+        </div>
+      </div>
+
+      <div class="launcher-body">
+        <div class="data-bar">
+          <div class="data-info">
+            <span id="files-status" class="status">Verificando arquivos guardados...</span>
+            <div id="progress-wrap" class="progress-wrap hidden">
+              <div id="progress-bar" class="progress-bar"></div>
+            </div>
+          </div>
+          <div class="data-actions">
+            <button id="btn-folder-picker" type="button" class="btn primary">Selecionar Pasta</button>
+            <input id="dir-picker" type="file" webkitdirectory directory multiple hidden />
+            <label id="lbl-zip-picker" class="btn" for="zip-picker">Selecionar ZIP</label>
+            <input id="zip-picker" type="file" accept=".zip,application/zip" hidden />
+            <button id="btn-clear-cache" type="button" class="btn ghost hidden">Trocar</button>
+          </div>
+        </div>
+
+        <div class="opts-strip">
+          <label>
+            <span>Idioma</span>
+            <select id="opt-lang">
+              <option value="pt" selected>Português</option>
+              <option value="en">English</option>
+              <option value="es">Español</option>
+              <option value="fr">Français</option>
+              <option value="de">Deutsch</option>
+              <option value="it">Italiano</option>
+            </select>
+          </label>
+          <label>
+            <span>Resolução</span>
+            <select id="opt-res">
+              <option value="1280x720" selected>1280×720</option>
+              <option value="960x540">960×540</option>
+              <option value="800x600">800×600</option>
+              <option value="1920x1080">1920×1080</option>
+            </select>
+          </label>
+          <label>
+            <span>Proporção</span>
+            <select id="opt-aspect">
+              <option value="0" selected>Auto Hor+</option>
+              <option value="1">16:9 Hor+</option>
+              <option value="2">21:9</option>
+              <option value="3">4:3</option>
+              <option value="4">Esticar</option>
+            </select>
+          </label>
+          <label>
+            <span>Volume (<b id="vol-label">85%</b>)</span>
+            <input id="opt-vol" type="range" min="0" max="100" value="85" />
+          </label>
+          <label class="hide-mobile">
+            <span>Cena</span>
+            <input id="opt-scene" type="text" placeholder="Menu" />
+          </label>
+        </div>
+
+        <div class="launch-row">
+          <button id="btn-toggle-launcher-log" type="button" class="btn small ghost">Log</button>
+          <button id="btn-gamepad-cfg" type="button" class="btn small"><span id="gp-launcher-badge">Controle</span></button>
+          <button id="btn-launch" type="button" class="btn accent" disabled>JOGAR</button>
+        </div>
+
+        <pre id="console-log" class="log hidden"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="game-stage" class="stage hidden">
+    <div class="hud-bar">
+      <span id="stage-title">HSA2</span>
+      <div class="hud-actions">
+        <button id="btn-stage-gamepad" type="button" class="btn small">Controle</button>
+        <button id="btn-toggle-touch" type="button" class="btn small">Botões</button>
+        <button id="btn-toggle-log" type="button" class="btn small">Log</button>
+        <button id="btn-pointer" type="button" class="btn small hide-mobile">Mouse</button>
+        <button id="btn-fullscreen" type="button" class="btn small">Tela</button>
+      </div>
+    </div>
+    <pre id="stage-log" class="stage-log hidden"></pre>
+    <div class="canvas-wrap">
+      <canvas id="canvas" width="1280" height="720" tabindex="0"></canvas>
+
+      <div id="touch-controls" class="touch-controls hidden">
+        <div id="touch-look-zone" class="touch-look-zone"></div>
+
+        <button id="tc-esc" type="button" class="tc-btn tc-esc">ESC</button>
+
+        <div id="tc-stick-zone" class="tc-stick-zone">
+          <div id="tc-stick-base" class="tc-stick-base">
+            <div id="tc-stick-knob" class="tc-stick-knob"></div>
+          </div>
+        </div>
+
+        <div class="tc-action-cluster">
+          <button id="tc-aim" type="button" class="tc-btn tc-aim">MIRAR</button>
+          <button id="tc-use" type="button" class="tc-btn tc-use">TOCAR</button>
+          <button id="tc-crouch" type="button" class="tc-btn tc-crouch">AGACHAR</button>
+          <button id="tc-fire" type="button" class="tc-btn tc-fire">ATIRAR</button>
+          <button id="tc-click" type="button" class="tc-btn tc-click">OK</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="gamepad-modal" class="gp-modal hidden" role="dialog" aria-modal="true" aria-label="Configuração de Controles">
+    <div class="gp-modal-card">
+      <div class="gp-modal-header">
+        <h2>Controles (Xbox / PlayStation / Genérico)</h2>
+        <button id="gp-btn-close" type="button" class="btn small ghost">Fechar</button>
+      </div>
+      <div class="gp-status-row">
+        <span id="gp-detect-status" class="gp-status">Nenhum controle conectado</span>
+        <button id="gp-btn-detect" type="button" class="btn small">Detectar</button>
+      </div>
+      <div class="gp-opts-grid">
+        <label class="gp-check">
+          <input id="gp-enabled" type="checkbox" checked />
+          <span>Ativar suporte a controles físicos</span>
+        </label>
+        <label class="gp-check">
+          <input id="gp-invy" type="checkbox" />
+          <span>Inverter Eixo Y da Câmera</span>
+        </label>
+        <label>
+          <span>Perfil do Controle</span>
+          <select id="gp-profile">
+            <option value="auto">Automático (Auto)</option>
+            <option value="xbox">Xbox (360 / One / Series)</option>
+            <option value="playstation">PlayStation (DS4 / DualSense)</option>
+            <option value="generic">Genérico HID / USB</option>
+          </select>
+        </label>
+        <label>
+          <span>Sensibilidade (<b id="gp-sens-val">15.5</b>)</span>
+          <input id="gp-sens" type="range" min="4" max="32" step="0.5" value="15.5" />
+        </label>
+        <label>
+          <span>Deadzone (<b id="gp-dead-val">18%</b>)</span>
+          <input id="gp-dead" type="range" min="5" max="35" step="1" value="18" />
+        </label>
+      </div>
+      <div id="gp-binds-grid" class="gp-binds-grid"></div>
+      <div class="gp-modal-footer">
+        <button id="gp-btn-reset" type="button" class="btn small ghost">Restaurar Padrão</button>
+        <button id="gp-btn-save" type="button" class="btn primary">Salvar Controle</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="hm2_gamepad.js?v=6"></script>
+  <script src="hm2_web.js?v=6"></script>
+</body>
+</html>

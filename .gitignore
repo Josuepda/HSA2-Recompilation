@@ -1,0 +1,32 @@
+# Proprietary game files (BYOG — never commit original assets)
+game_files/*
+!game_files/.gitkeep
+**/game_files/*
+!**/game_files/.gitkeep
+hitman2.exe
+RenderD3D.dll
+RenderOpenGL.dll
+streams.wav
+
+# Generated lifted C code derived from original binary
+**/src/recomp/gen/
+
+# Build & local caches
+build/
+build_linux/
+build_wasm/
+build_wasm_mobile/
+build_android_arm64/
+.gradle/
+**/.cxx/
+**/local.properties
+**/android/app/build/
+**/android/build/
+*.o
+*.obj
+*.pdb
+__pycache__/
+.venv_recomp/
+user_data/Save/
+user_data/textures_files/
+user_data/crash_diag.txt

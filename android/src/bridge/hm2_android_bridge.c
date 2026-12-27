@@ -1,0 +1,3412 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * hm2_android_bridge.c — Complete Native C11 x86->ARM64 Android Host Bridge for Hitman 2: Silent Assassin
+ *
+ * Bridges:
+ *   1. KERNEL32.dll (Direct Flash POSIX File I/O, Streaming Scene Patching, pthreads on Cortex-A55)
+ *   2. USER32.dll & GDI32.dll (ANativeWindow, Touch/Virtual Gamepad Input, SwapBuffers)
+ *   3. OPENGL32.dll (Routed through hm2_gl1_mobile.c -> OpenGL ES 3.2 or Vulkan 1.1+ on ARM Mali)
+ *   4. DINPUT8.dll (IDirectInput8A & IDirectInputDevice8A -> Native Multi-Touch / Virtual Gamepad)
+ *   5. DSOUND.dll & EAX.DLL (IDirectSound8/Buffer/3D/Notify -> Native Android AAudio on Cortex-A55)
+ *   6. ADVAPI32.dll (Virtualized Registry)
+ */
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+
+#include "hm2/hm2_recomp_rt.h"
+#include "hm2/hm2_gl1_webgl2.h"
+#include "hm2/hm2_gpu_mobile.h"
+#include "hm2/hm2_dsound_webaudio.h"
+#include "hm2/hm2_mediatek_opt.h"
+#include "hm2/hm2_mobile_mem.h"
+#include "hm2/hm2_android_api.h"
+#include "hm2/hm2_crash_log.h"
+#include "hm2/hm2_gfx.h"
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#if HM2_HAVE_PTHREADS
+#include <pthread.h>
+static pthread_mutex_t g_ev_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ev_cv  = PTHREAD_COND_INITIALIZER;
+static volatile bool   g_bridge_shutting_down = false;
+#endif
+
+static inline double hm2_now_ms(void) {
+    return (double)hm2_qpc_now() * 1e-6;
+}
+#define emscripten_get_now() hm2_now_ms()
+
+/* ============================================================================
+ * Calling Convention Return Helper (__stdcall: pops return IP + N*4 arg bytes)
+ * ============================================================================ */
+static inline uint32_t arg32(Hm2CpuState *c, int idx) {
+    return hm2_r32(c, c->esp + 4u + (uint32_t)idx * 4u);
+}
+static inline float argf32(Hm2CpuState *c, int idx) {
+    return hm2_rf32(c, c->esp + 4u + (uint32_t)idx * 4u);
+}
+static inline double argf64_slot(Hm2CpuState *c, int dword_idx) {
+    return hm2_rf64(c, c->esp + 4u + (uint32_t)dword_idx * 4u);
+}
+static inline void stdcall_ret(Hm2CpuState *c, int num_dwords, uint32_t eax_val) {
+    uint32_t ret_ip = hm2_pop32(c);
+    c->esp += (uint32_t)num_dwords * 4u;
+    c->eax = eax_val;
+    c->eip = ret_ip;
+}
+
+static uint32_t g_last_error = 0;
+
+/* Ring buffer of recent thunks/file opens for instant diagnostics on RaiseException */
+#define HM2_TRACE_CAP 64
+static char g_trace_ring[HM2_TRACE_CAP][128];
+static int  g_trace_pos = 0;
+static void trace_push(const char *tag, const char *detail) {
+    snprintf(g_trace_ring[g_trace_pos], sizeof(g_trace_ring[0]), "%s: %s", tag, detail ? detail : "");
+    g_trace_pos = (g_trace_pos + 1) % HM2_TRACE_CAP;
+}
+static void trace_dump(void) {
+    fprintf(stderr, "[HM2 TRACE] Last %d events:\n", HM2_TRACE_CAP);
+    for (int i = 0; i < HM2_TRACE_CAP; ++i) {
+        int idx = (g_trace_pos + i) % HM2_TRACE_CAP;
+        if (g_trace_ring[idx][0]) fprintf(stderr, "  %s\n", g_trace_ring[idx]);
+    }
+}
+
+/* Minimal Win32 Global Atom Table */
+#define HM2_ATOM_CAP 128
+static char g_atoms[HM2_ATOM_CAP][128];
+static uint16_t atom_add(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (int i = 0; i < HM2_ATOM_CAP; ++i) {
+        if (g_atoms[i][0] && hm2_stricmp(g_atoms[i], s) == 0) return (uint16_t)(0xC000 + i);
+    }
+    for (int i = 0; i < HM2_ATOM_CAP; ++i) {
+        if (!g_atoms[i][0]) { snprintf(g_atoms[i], sizeof(g_atoms[i]), "%s", s); return (uint16_t)(0xC000 + i); }
+    }
+    return 0;
+}
+static uint16_t atom_del(uint16_t a) {
+    int i = (int)a - 0xC000;
+    if (i >= 0 && i < HM2_ATOM_CAP) g_atoms[i][0] = '\0';
+    return 0;
+}
+static int atom_get(uint16_t a, char *dst, int cap) {
+    int i = (int)a - 0xC000;
+    if (i < 0 || i >= HM2_ATOM_CAP || !g_atoms[i][0] || !dst || cap <= 0) return 0;
+    int n = snprintf(dst, (size_t)cap, "%s", g_atoms[i]);
+    return (n < cap) ? n : (cap - 1);
+}
+
+static uint16_t ctype1_for_char(unsigned char ch) {
+    uint16_t m = 0;
+    if (isupper(ch))  m |= 0x0001u | 0x0100u; /* C1_UPPER | C1_ALPHA */
+    if (islower(ch))  m |= 0x0002u | 0x0100u; /* C1_LOWER | C1_ALPHA */
+    if (isdigit(ch))  m |= 0x0004u;           /* C1_DIGIT */
+    if (isspace(ch))  m |= 0x0008u;           /* C1_SPACE */
+    if (ispunct(ch))  m |= 0x0010u;           /* C1_PUNCT */
+    if (iscntrl(ch))  m |= 0x0020u;           /* C1_CNTRL */
+    if (ch == ' ' || ch == '\t') m |= 0x0040u;/* C1_BLANK */
+    if (isxdigit(ch)) m |= 0x0080u;           /* C1_XDIGIT */
+    if (ch >= 0xC0u && ch != 0xD7u && ch != 0xF7u) m |= 0x0100u; /* Latin-1 letters */
+    return m;
+}
+
+/* ============================================================================
+ * Handle & Object Mapping Tables (SoA + O(1) Free-Stack Pool)
+ * ============================================================================ */
+typedef enum HandleKind {
+    HK_NONE = 0,
+    HK_POSIX_FD,
+    HK_MEM_STREAM,
+    HK_MEM_BORROWED,
+    HK_FIND_FILE,
+    HK_EVENT
+} HandleKind;
+
+static inline bool is_mem_hdl(uint8_t k) {
+    return (k == HK_MEM_STREAM || k == HK_MEM_BORROWED);
+}
+
+typedef struct MemStream {
+    uint8_t *data;
+    size_t   size;
+    size_t   pos;
+    int      cache_slot;
+} MemStream;
+
+typedef struct FindState {
+    Hm2Dir *dir;
+    char    pattern[128];
+} FindState;
+
+#ifdef HM2_LOW_RAM
+#define ZIP_CACHE_SLOTS 1
+#else
+#define ZIP_CACHE_SLOTS 2
+#endif
+typedef struct ZipCacheEntry {
+    char      path[HM2_MAX_PATH];
+    Hm2LangId lang;
+    uint8_t  *data;
+    size_t    size;
+    uint64_t  tick;
+    int       refcnt;
+} ZipCacheEntry;
+
+static ZipCacheEntry g_zip_cache[ZIP_CACHE_SLOTS];
+static uint64_t      g_zip_cache_clock = 1;
+
+#define MAX_HANDLES 2048
+static uint8_t   g_hdl_kind[MAX_HANDLES];
+static int       g_hdl_fd[MAX_HANDLES];
+static MemStream g_hdl_mem[MAX_HANDLES];
+static FindState g_hdl_find[MAX_HANDLES];
+static bool      g_hdl_event_sig[MAX_HANDLES];
+static bool      g_hdl_event_manual[MAX_HANDLES];
+static int       g_hdl_free_stack[MAX_HANDLES];
+static int       g_hdl_free_top = 0;
+static Hm2Mutex  g_handle_cs;
+
+static void init_handle_pool(void) {
+    memset(g_hdl_kind, 0, sizeof(g_hdl_kind));
+    memset(g_hdl_fd,  -1, sizeof(g_hdl_fd));
+    memset(g_hdl_mem,  0, sizeof(g_hdl_mem));
+    memset(g_hdl_find, 0, sizeof(g_hdl_find));
+    memset(g_hdl_event_sig, 0, sizeof(g_hdl_event_sig));
+    memset(g_hdl_event_manual, 0, sizeof(g_hdl_event_manual));
+    g_hdl_free_top = 0;
+    for (int i = MAX_HANDLES - 1; i >= 4; --i) {
+        g_hdl_free_stack[g_hdl_free_top++] = i;
+    }
+}
+
+static inline int lookup_handle_idx(uint32_t h32) {
+    uint32_t idx = h32 - 0x1000u;
+    return (idx >= 4u && idx < MAX_HANDLES && g_hdl_kind[idx] != HK_NONE) ? (int)idx : -1;
+}
+
+static void free_handle_idx(int idx) {
+    if (idx < 4 || idx >= MAX_HANDLES) return;
+    hm2_mutex_lock(&g_handle_cs);
+    if (g_hdl_kind[idx] != HK_NONE) {
+        g_hdl_kind[idx] = HK_NONE;
+        g_hdl_fd[idx]   = -1;
+        g_hdl_free_stack[g_hdl_free_top++] = idx;
+    }
+    hm2_mutex_unlock(&g_handle_cs);
+}
+
+static uint32_t alloc_fd_handle(int fd) {
+    if (fd < 0) return 0xFFFFFFFFu;
+    hm2_mutex_lock(&g_handle_cs);
+    uint32_t out = 0xFFFFFFFFu;
+    if (g_hdl_free_top > 0) {
+        int idx = g_hdl_free_stack[--g_hdl_free_top];
+        g_hdl_kind[idx] = HK_POSIX_FD;
+        g_hdl_fd[idx]   = fd;
+        out = (uint32_t)(0x1000 + idx);
+    }
+    hm2_mutex_unlock(&g_handle_cs);
+    return out;
+}
+
+static uint32_t alloc_mem_handle(uint8_t *data, size_t size) {
+    hm2_mutex_lock(&g_handle_cs);
+    uint32_t out = 0xFFFFFFFFu;
+    if (g_hdl_free_top > 0) {
+        int idx = g_hdl_free_stack[--g_hdl_free_top];
+        g_hdl_kind[idx]           = HK_MEM_STREAM;
+        g_hdl_mem[idx].data       = data;
+        g_hdl_mem[idx].size       = size;
+        g_hdl_mem[idx].pos        = 0;
+        g_hdl_mem[idx].cache_slot = -1;
+        out = (uint32_t)(0x1000 + idx);
+    }
+    hm2_mutex_unlock(&g_handle_cs);
+    return out;
+}
+
+static uint32_t alloc_event_handle(bool manual_reset, bool initial_state) {
+    hm2_mutex_lock(&g_handle_cs);
+    uint32_t out = 0xFFFFFFFFu;
+    if (g_hdl_free_top > 0) {
+        int idx = g_hdl_free_stack[--g_hdl_free_top];
+        g_hdl_kind[idx]         = HK_EVENT;
+        g_hdl_event_sig[idx]    = initial_state;
+        g_hdl_event_manual[idx] = manual_reset;
+        out = (uint32_t)(0x1000 + idx);
+    }
+    hm2_mutex_unlock(&g_handle_cs);
+    return out;
+}
+
+static void flush_zip_cache(void) {
+    hm2_mutex_lock(&g_handle_cs);
+    for (int i = 0; i < ZIP_CACHE_SLOTS; ++i) {
+        if (g_zip_cache[i].data && g_zip_cache[i].refcnt <= 0) {
+            free(g_zip_cache[i].data);
+            memset(&g_zip_cache[i], 0, sizeof(g_zip_cache[i]));
+        }
+    }
+    hm2_mutex_unlock(&g_handle_cs);
+}
+
+/* Low-RAM Disk-Streamed Patched Scene ZIP (0 MB ZIP held in RAM -> < 128 KB peak!) */
+static uint32_t open_or_cache_patched_zip(const Hm2I18n *i18n, const Hm2Vfs *vfs, const char *real_path) {
+    if (!vfs || !real_path) return 0;
+    /* Notify Scene-Partitioned Memory Manager to purge the previous scene's RAM! */
+    hm2_mobile_mem_on_scene_open(real_path);
+
+    bool want_loc_patch = (i18n && i18n->count > 0);
+    bool have_active_mods = (vfs->active_mod_count > 0);
+    if (!want_loc_patch && !have_active_mods) return 0;
+
+    char cache_zip[HM2_MAX_PATH];
+    snprintf(cache_zip, sizeof(cache_zip), "%s/scene_patch_cache.zip", vfs->userdata_dir);
+    hm2_normalize_slashes(cache_zip);
+    hm2_mkdir_p(vfs->userdata_dir);
+
+    /* Stream-patch directly onto flash storage in 64 KB chunks (never allocates full 40 MB ZIP in RAM!) */
+    if (!hm2_i18n_build_patched_zip_to_file(i18n, vfs, real_path, cache_zip)) {
+        return 0;
+    }
+    int fd = open(cache_zip, O_RDONLY);
+    if (fd < 0) return 0;
+    return alloc_fd_handle(fd);
+}
+
+/* ============================================================================
+ * HTML5 Canvas Window, DirectInput8 Queues & Frame Stats
+ * ============================================================================ */
+static Hm2CpuState *g_main_cpu         = NULL;
+static uint32_t     g_guest_wndproc_va = 0;
+static int          g_fb_w             = 1920;
+static int          g_fb_h             = 1080;
+static uint32_t     g_gl_str_vendor    = 0;
+static uint32_t     g_gl_str_renderer  = 0;
+static uint32_t     g_gl_str_version   = 0;
+static uint32_t     g_gl_str_exts      = 0;
+
+static uint64_t g_frames_swapped  = 0;
+static double   g_last_swap_ms    = 0.0;
+static uint64_t g_postload_warmup = 0;
+static uint64_t g_postload_frames = 0;
+static uint64_t g_postload_t0_ns  = 0;
+static uint64_t g_postload_t1_ns  = 0;
+
+uint64_t hm2_get_frames_swapped(void) { return g_frames_swapped; }
+double   hm2_get_last_swap_ms(void)   { return g_last_swap_ms; }
+void hm2_get_postload_stats(uint64_t *out_frames, double *out_secs) {
+    if (out_frames) *out_frames = g_postload_frames;
+    if (out_secs) {
+        *out_secs = (g_postload_t1_ns > g_postload_t0_ns)
+            ? ((double)(g_postload_t1_ns - g_postload_t0_ns) / 1e9)
+            : 0.0;
+    }
+}
+
+typedef struct DiEvent {
+    uint32_t ofs;
+    uint32_t data;
+    uint32_t ts;
+    uint32_t seq;
+} DiEvent;
+
+#define DI_QUEUE_CAP 256
+static DiEvent  g_dik_queue[DI_QUEUE_CAP];
+static int      g_dik_head = 0, g_dik_tail = 0;
+static uint32_t g_di_seq = 1;
+static uint8_t  g_dik_state[256];
+
+static DiEvent  g_dim_queue[DI_QUEUE_CAP];
+static int      g_dim_head = 0, g_dim_tail = 0;
+static int32_t  g_mouse_dx = 0, g_mouse_dy = 0, g_mouse_dz = 0;
+static uint32_t g_di9_mouse_calls = 0;
+static int32_t  g_mouse_x  = 960, g_mouse_y = 540;
+static uint8_t  g_mouse_btns[8];
+
+static void push_dik_event(uint8_t dik, bool down) {
+    if (!dik) return;
+    g_dik_state[dik] = down ? 0x80u : 0x00u;
+    int nxt = (g_dik_tail + 1) % DI_QUEUE_CAP;
+    if (nxt != g_dik_head) {
+        g_dik_queue[g_dik_tail] = (DiEvent){ dik, down ? 0x80u : 0x00u, (uint32_t)hm2_time_ms(), g_di_seq++ };
+        g_dik_tail = nxt;
+    }
+}
+
+static void push_dim_event(uint32_t ofs, uint32_t data) {
+    int nxt = (g_dim_tail + 1) % DI_QUEUE_CAP;
+    if (nxt != g_dim_head) {
+        g_dim_queue[g_dim_tail] = (DiEvent){ ofs, data, (uint32_t)hm2_time_ms(), g_di_seq++ };
+        g_dim_tail = nxt;
+    }
+}
+
+static uint8_t dom_code_to_dik(const char *code) {
+    if (!code || !code[0]) return 0;
+    if (strcmp(code, "Escape") == 0)       return 0x01;
+    if (strcmp(code, "Digit1") == 0)       return 0x02;
+    if (strcmp(code, "Digit2") == 0)       return 0x03;
+    if (strcmp(code, "Digit3") == 0)       return 0x04;
+    if (strcmp(code, "Digit4") == 0)       return 0x05;
+    if (strcmp(code, "Digit5") == 0)       return 0x06;
+    if (strcmp(code, "Digit6") == 0)       return 0x07;
+    if (strcmp(code, "Digit7") == 0)       return 0x08;
+    if (strcmp(code, "Digit8") == 0)       return 0x09;
+    if (strcmp(code, "Digit9") == 0)       return 0x0A;
+    if (strcmp(code, "Digit0") == 0)       return 0x0B;
+    if (strcmp(code, "Backspace") == 0)    return 0x0E;
+    if (strcmp(code, "Tab") == 0)          return 0x0F;
+    if (strcmp(code, "KeyQ") == 0)         return 0x10;
+    if (strcmp(code, "KeyW") == 0)         return 0x11;
+    if (strcmp(code, "KeyE") == 0)         return 0x12;
+    if (strcmp(code, "KeyR") == 0)         return 0x13;
+    if (strcmp(code, "KeyT") == 0)         return 0x14;
+    if (strcmp(code, "KeyY") == 0)         return 0x15;
+    if (strcmp(code, "KeyU") == 0)         return 0x16;
+    if (strcmp(code, "KeyI") == 0)         return 0x17;
+    if (strcmp(code, "KeyO") == 0)         return 0x18;
+    if (strcmp(code, "KeyP") == 0)         return 0x19;
+    if (strcmp(code, "Enter") == 0)        return 0x1C;
+    if (strcmp(code, "ControlLeft") == 0)  return 0x1D;
+    if (strcmp(code, "KeyA") == 0)         return 0x1E;
+    if (strcmp(code, "KeyS") == 0)         return 0x1F;
+    if (strcmp(code, "KeyD") == 0)         return 0x20;
+    if (strcmp(code, "KeyF") == 0)         return 0x21;
+    if (strcmp(code, "KeyG") == 0)         return 0x22;
+    if (strcmp(code, "KeyH") == 0)         return 0x23;
+    if (strcmp(code, "KeyJ") == 0)         return 0x24;
+    if (strcmp(code, "KeyK") == 0)         return 0x25;
+    if (strcmp(code, "KeyL") == 0)         return 0x26;
+    if (strcmp(code, "ShiftLeft") == 0)    return 0x2A;
+    if (strcmp(code, "KeyZ") == 0)         return 0x2C;
+    if (strcmp(code, "KeyX") == 0)         return 0x2D;
+    if (strcmp(code, "KeyC") == 0)         return 0x2E;
+    if (strcmp(code, "KeyV") == 0)         return 0x2F;
+    if (strcmp(code, "KeyB") == 0)         return 0x30;
+    if (strcmp(code, "KeyN") == 0)         return 0x31;
+    if (strcmp(code, "KeyM") == 0)         return 0x32;
+    if (strcmp(code, "ShiftRight") == 0)   return 0x36;
+    if (strcmp(code, "AltLeft") == 0)      return 0x38;
+    if (strcmp(code, "Space") == 0)        return 0x39;
+    if (strcmp(code, "CapsLock") == 0)     return 0x3A;
+    if (strcmp(code, "F1") == 0)           return 0x3B;
+    if (strcmp(code, "F2") == 0)           return 0x3C;
+    if (strcmp(code, "F3") == 0)           return 0x3D;
+    if (strcmp(code, "F4") == 0)           return 0x3E;
+    if (strcmp(code, "F5") == 0)           return 0x3F;
+    if (strcmp(code, "F6") == 0)           return 0x40;
+    if (strcmp(code, "F7") == 0)           return 0x41;
+    if (strcmp(code, "F8") == 0)           return 0x42;
+    if (strcmp(code, "F9") == 0)           return 0x43;
+    if (strcmp(code, "F10") == 0)          return 0x44;
+    if (strcmp(code, "F11") == 0)          return 0x57;
+    if (strcmp(code, "F12") == 0)          return 0x58;
+    if (strcmp(code, "ControlRight") == 0) return 0x9D;
+    if (strcmp(code, "AltRight") == 0)     return 0xB8;
+    if (strcmp(code, "ArrowUp") == 0)      return 0xC8;
+    if (strcmp(code, "ArrowLeft") == 0)    return 0xCB;
+    if (strcmp(code, "ArrowRight") == 0)   return 0xCD;
+    if (strcmp(code, "ArrowDown") == 0)    return 0xD0;
+    return 0;
+}
+
+/* ============================================================================
+ * Native Android Multi-Touch & Virtual Gamepad Thread-Safe Event Ring Buffer
+ * ============================================================================ */
+typedef enum AndroidInputKind {
+    AIN_KEY = 1,
+    AIN_MOUSE_DELTA = 2,
+    AIN_MOUSE_ABS = 3,
+    AIN_MOUSE_BTN = 4,
+    AIN_RESIZE = 5,
+    AIN_QUIT = 6,
+    AIN_TOUCH_MOUSE = 7,
+    AIN_MOUSE_WHEEL = 8
+} AndroidInputKind;
+
+typedef struct AndroidInputEv {
+    AndroidInputKind kind;
+    int32_t          a;
+    int32_t          b;
+} AndroidInputEv;
+
+#define ANDROID_IN_CAP 256
+static AndroidInputEv g_ain_ring[ANDROID_IN_CAP];
+static int            g_ain_head = 0, g_ain_tail = 0;
+static Hm2Mutex       g_ain_mtx;
+static bool           g_ain_mtx_ready = false;
+
+static void push_android_ev(AndroidInputKind k, int32_t a, int32_t b) {
+    if (!g_ain_mtx_ready) return;
+    hm2_mutex_lock(&g_ain_mtx);
+    int nxt = (g_ain_head + 1) % ANDROID_IN_CAP;
+    if (nxt != g_ain_tail) {
+        g_ain_ring[g_ain_head].kind = k;
+        g_ain_ring[g_ain_head].a    = a;
+        g_ain_ring[g_ain_head].b    = b;
+        g_ain_head = nxt;
+    }
+    hm2_mutex_unlock(&g_ain_mtx);
+}
+
+void hm2_android_push_key(uint8_t dik_code, bool down) { push_android_ev(AIN_KEY, dik_code, down ? 1 : 0); }
+void hm2_android_push_mouse_delta(int32_t dx, int32_t dy) { push_android_ev(AIN_MOUSE_DELTA, dx, dy); }
+void hm2_android_push_mouse_abs(int32_t x, int32_t y) { push_android_ev(AIN_MOUSE_ABS, x, y); }
+void hm2_android_push_touch_mouse(int32_t x, int32_t y) { push_android_ev(AIN_TOUCH_MOUSE, x, y); }
+void hm2_android_push_mouse_button(int button_idx, bool down) { push_android_ev(AIN_MOUSE_BTN, button_idx, down ? 1 : 0); }
+void hm2_android_push_mouse_wheel(int32_t dz) { push_android_ev(AIN_MOUSE_WHEEL, dz, 0); }
+void hm2_android_push_resize(int width, int height) { push_android_ev(AIN_RESIZE, width, height); }
+void hm2_android_request_quit(void) { push_android_ev(AIN_QUIT, 0, 0); }
+
+bool hm2_android_is_scope_active(void) {
+    return hm2_gl1_is_scope_active();
+}
+
+static void pump_js_input(void) {
+    if (!g_ain_mtx_ready) return;
+    for (;;) {
+        AndroidInputEv ev;
+        bool got = false;
+        hm2_mutex_lock(&g_ain_mtx);
+        if (g_ain_tail != g_ain_head) {
+            ev = g_ain_ring[g_ain_tail];
+            g_ain_tail = (g_ain_tail + 1) % ANDROID_IN_CAP;
+            got = true;
+        }
+        hm2_mutex_unlock(&g_ain_mtx);
+        if (!got) break;
+
+        switch (ev.kind) {
+            case AIN_QUIT:
+                if (g_main_cpu) { g_main_cpu->halted = true; g_main_cpu->exit_code = 0; }
+                break;
+            case AIN_RESIZE:
+                if (ev.a > 0 && ev.b > 0) {
+                    /* Keep logical game resolution intact; tell GPU backend the new physical surface size */
+                    hm2_gl1_resize(ev.a, ev.b);
+                    if (g_main_cpu && g_main_cpu->cfg) {
+                        hm2_gl1_set_aspect(g_main_cpu->cfg->aspect_mode, g_fb_w, g_fb_h);
+                    }
+                }
+                break;
+            case AIN_KEY:
+                if (ev.a > 0 && ev.a < 256) push_dik_event((uint8_t)ev.a, ev.b != 0);
+                break;
+            case AIN_MOUSE_DELTA:
+                if (ev.a != 0) { g_mouse_dx += ev.a; push_dim_event(0, (uint32_t)ev.a); }
+                if (ev.b != 0) { g_mouse_dy += ev.b; push_dim_event(4, (uint32_t)ev.b); }
+                g_mouse_x += ev.a; g_mouse_y += ev.b;
+                if (g_mouse_x < 0) g_mouse_x = 0;
+                if (g_mouse_y < 0) g_mouse_y = 0;
+                if (g_mouse_x >= g_fb_w) g_mouse_x = g_fb_w - 1;
+                if (g_mouse_y >= g_fb_h) g_mouse_y = g_fb_h - 1;
+                break;
+            case AIN_MOUSE_ABS:
+                g_mouse_x = ev.a; g_mouse_y = ev.b;
+                break;
+            case AIN_TOUCH_MOUSE: {
+                int32_t nx = ev.a, ny = ev.b;
+                if (nx < 0) nx = 0;
+                if (ny < 0) ny = 0;
+                if (nx >= g_fb_w) nx = g_fb_w - 1;
+                if (ny >= g_fb_h) ny = g_fb_h - 1;
+                int32_t dx = nx - g_mouse_x;
+                int32_t dy = ny - g_mouse_y;
+                g_mouse_x = nx;
+                g_mouse_y = ny;
+                if (dx != 0) { g_mouse_dx += dx; push_dim_event(0, (uint32_t)dx); }
+                if (dy != 0) { g_mouse_dy += dy; push_dim_event(4, (uint32_t)dy); }
+                break;
+            }
+            case AIN_MOUSE_WHEEL:
+                if (ev.a != 0) {
+                    g_mouse_dz += ev.a;
+                    push_dim_event(8, (uint32_t)ev.a); /* DIMOFS_Z = 8 */
+                }
+                break;
+            case AIN_MOUSE_BTN: {
+                uint8_t val = ev.b ? 0x80u : 0x00u;
+                if (ev.a == 0)      { g_mouse_btns[0] = val; push_dim_event(12, val); }
+                else if (ev.a == 1) { g_mouse_btns[1] = val; push_dim_event(13, val); }
+                else if (ev.a == 2) { g_mouse_btns[2] = val; push_dim_event(14, val); }
+                break;
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * 32-bit COM Proxies (DirectInput8 & DirectSound8/3D/Notify)
+ * ============================================================================ */
+static uint32_t g_vt_dinput8   = 0;
+static uint32_t g_vt_didevice8 = 0;
+static uint32_t g_vt_dsound8   = 0;
+static uint32_t g_vt_dsbuf     = 0;
+static uint32_t g_vt_ds3db     = 0;
+static uint32_t g_vt_ds3dl     = 0;
+static uint32_t g_vt_dsnotify  = 0;
+static uint32_t g_com_obj_bump = 0;
+
+#define MAX_DS_BUFS 2048
+static uint8_t  g_ds_in_use[MAX_DS_BUFS];
+static int32_t  g_ds_refcnt[MAX_DS_BUFS];
+static int32_t  g_ds_guest_vol[MAX_DS_BUFS];
+static uint32_t g_ds_shadow_va[MAX_DS_BUFS];
+static uint32_t g_ds_buf_bytes[MAX_DS_BUFS];
+static uint32_t g_ds_lock_off1[MAX_DS_BUFS];
+static float    g_ds_pos_x[MAX_DS_BUFS];
+static float    g_ds_pos_y[MAX_DS_BUFS];
+static float    g_ds_pos_z[MAX_DS_BUFS];
+static float    g_ds_min_dist[MAX_DS_BUFS];
+static float    g_ds_max_dist[MAX_DS_BUFS];
+static uint32_t g_ds_mode_3d[MAX_DS_BUFS];
+static float    g_ds_lis_pos[3]   = { 0.0f, 0.0f, 0.0f };
+static float    g_ds_lis_front[3] = { 0.0f, 0.0f, 1.0f };
+static float    g_ds_lis_top[3]   = { 0.0f, 1.0f, 0.0f };
+static float    g_ds_lis_rolloff  = 1.0f;
+static int      g_ds_free_stack[MAX_DS_BUFS];
+static int      g_ds_free_top = 0;
+static Hm2Mutex g_ds_cs;
+
+static bool g_audio_notify_fired = false;
+
+static void signal_event_handle(uint32_t event_handle32) {
+#if HM2_HAVE_PTHREADS
+    pthread_mutex_lock(&g_ev_mtx);
+    int hi = lookup_handle_idx(event_handle32);
+    if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT) {
+        g_hdl_event_sig[hi] = true;
+        pthread_cond_broadcast(&g_ev_cv);
+    }
+    pthread_mutex_unlock(&g_ev_mtx);
+#else
+    int hi = lookup_handle_idx(event_handle32);
+    if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT) {
+        g_hdl_event_sig[hi] = true;
+    }
+#endif
+}
+
+static void on_webaudio_notify(uint32_t event_handle32) {
+    signal_event_handle(event_handle32);
+    g_audio_notify_fired = true;
+}
+
+static void init_ds_pool(void) {
+    memset(g_ds_in_use, 0, sizeof(g_ds_in_use));
+    memset(g_ds_refcnt, 0, sizeof(g_ds_refcnt));
+    memset(g_ds_guest_vol, 0, sizeof(g_ds_guest_vol));
+    memset(g_ds_shadow_va, 0, sizeof(g_ds_shadow_va));
+    memset(g_ds_buf_bytes, 0, sizeof(g_ds_buf_bytes));
+    memset(g_ds_lock_off1, 0, sizeof(g_ds_lock_off1));
+    memset(g_ds_pos_x, 0, sizeof(g_ds_pos_x));
+    memset(g_ds_pos_y, 0, sizeof(g_ds_pos_y));
+    memset(g_ds_pos_z, 0, sizeof(g_ds_pos_z));
+    memset(g_ds_mode_3d, 0, sizeof(g_ds_mode_3d));
+    for (int i = 0; i < MAX_DS_BUFS; ++i) {
+        g_ds_min_dist[i] = 1.0f;
+        g_ds_max_dist[i] = 1000000000.0f;
+    }
+    g_ds_free_top = 0;
+    for (int i = MAX_DS_BUFS - 1; i >= 1; --i) {
+        g_ds_free_stack[g_ds_free_top++] = i;
+    }
+}
+
+static int alloc_ds_slot(void) {
+    hm2_mutex_lock(&g_ds_cs);
+    int slot = (g_ds_free_top > 0) ? g_ds_free_stack[--g_ds_free_top] : (MAX_DS_BUFS - 1);
+    g_ds_in_use[slot]    = 1;
+    g_ds_refcnt[slot]    = 1;
+    g_ds_guest_vol[slot] = 0;
+    g_ds_shadow_va[slot] = 0;
+    g_ds_buf_bytes[slot] = 0;
+    g_ds_lock_off1[slot] = 0;
+    g_ds_pos_x[slot]     = 0.0f; g_ds_pos_y[slot] = 0.0f; g_ds_pos_z[slot] = 0.0f;
+    g_ds_min_dist[slot]  = 1.0f; g_ds_max_dist[slot] = 1000000000.0f;
+    g_ds_mode_3d[slot]   = 0u;
+    hm2_mutex_unlock(&g_ds_cs);
+    return slot;
+}
+
+static void release_ds_slot(uint32_t slot) {
+    extern void hm2_rt_arena_free(uint32_t);
+    if (slot == 0 || slot >= MAX_DS_BUFS) return;
+    hm2_webaudio_release_slot(slot);
+    hm2_mutex_lock(&g_ds_cs);
+    if (g_ds_shadow_va[slot]) {
+        hm2_rt_arena_free(g_ds_shadow_va[slot]);
+        g_ds_shadow_va[slot] = 0;
+    }
+    if (g_ds_in_use[slot]) {
+        g_ds_in_use[slot] = 0;
+        if (g_ds_free_top < MAX_DS_BUFS) g_ds_free_stack[g_ds_free_top++] = (int)slot;
+    }
+    hm2_mutex_unlock(&g_ds_cs);
+}
+
+static uint32_t build_com_vtable(Hm2CpuState *cpu, uint32_t vt_va, const char *prefix, int method_count) {
+    for (int m = 0; m < method_count; ++m) {
+        char tname[64];
+        snprintf(tname, sizeof(tname), "COM!%s_%d", prefix, m);
+        hm2_w32(cpu, vt_va + (uint32_t)m * 4u, hm2_rt_register_thunk(tname));
+    }
+    return vt_va;
+}
+
+static uint32_t create_com_obj(Hm2CpuState *cpu, uint32_t vt_va, uint32_t tag, uint32_t extra) {
+    hm2_mutex_lock(&g_ds_cs);
+    uint32_t obj = g_com_obj_bump;
+    g_com_obj_bump += 32u;
+    if (g_com_obj_bump >= HM2_COM_VTABLE_BASE + 0x003E0000u) {
+        g_com_obj_bump = HM2_COM_VTABLE_BASE + 0x20000u;
+    }
+    hm2_mutex_unlock(&g_ds_cs);
+    hm2_w32(cpu, obj + 0,  vt_va);
+    hm2_w32(cpu, obj + 4,  1u);
+    hm2_w32(cpu, obj + 8,  tag);
+    hm2_w32(cpu, obj + 12, extra);
+    return obj;
+}
+
+static void handle_com_thunk(Hm2CpuState *c, const char *sub) {
+    uint32_t self = arg32(c, 0);
+    uint32_t tag  = self ? hm2_r32(c, self + 8) : 0;
+
+    if (strncmp(sub, "DI8_", 4) == 0) {
+        int m = atoi(sub + 4);
+        switch (m) {
+            case 0: if (arg32(c, 2)) hm2_w32(c, arg32(c, 2), self); stdcall_ret(c, 3, 0); return;
+            case 1: stdcall_ret(c, 1, 2); return;
+            case 2: stdcall_ret(c, 1, 0); return;
+            case 3: {
+                uint32_t rguid = arg32(c, 1), ppdev = arg32(c, 2);
+                uint32_t d0 = rguid ? hm2_r32(c, rguid) : 0;
+                uint32_t dev_kind = (d0 == 0x6F1D2B60u) ? 2u : 1u;
+                uint32_t dev_obj = create_com_obj(c, g_vt_didevice8, dev_kind, 0);
+                if (ppdev) hm2_w32(c, ppdev, dev_obj);
+                stdcall_ret(c, 4, 0); return;
+            }
+            case 4: {
+                uint32_t dtype = arg32(c, 1), cb_va = arg32(c, 2), pvref = arg32(c, 3);
+                if (cb_va) {
+                    uint32_t inst = hm2_rt_arena_alloc(c, 600);
+                    if (dtype == 0 || dtype == 3 || (dtype & 0xFFu) == 0x13u) {
+                        memset(c->mem_base + inst, 0, 580);
+                        hm2_w32(c, inst, 580u);
+                        static const uint8_t guid_kbd[16] = { 0x61,0x2B,0x1D,0x6F, 0xA0,0xD5, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 };
+                        memcpy(c->mem_base + inst + 4,  guid_kbd, 16);
+                        memcpy(c->mem_base + inst + 20, guid_kbd, 16);
+                        hm2_w32(c, inst + 36, 0x00000413u);
+                        memcpy(c->mem_base + inst + 40,  "Keyboard", 9);
+                        memcpy(c->mem_base + inst + 300, "Keyboard", 9);
+                        uint32_t args[2] = { inst, pvref };
+                        hm2_rt_invoke_stdcall_callback(c, cb_va, 2, args);
+                    }
+                    if (dtype == 0 || dtype == 2 || (dtype & 0xFFu) == 0x12u) {
+                        memset(c->mem_base + inst, 0, 580);
+                        hm2_w32(c, inst, 580u);
+                        static const uint8_t guid_mse[16] = { 0x60,0x2B,0x1D,0x6F, 0xA0,0xD5, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 };
+                        memcpy(c->mem_base + inst + 4,  guid_mse, 16);
+                        memcpy(c->mem_base + inst + 20, guid_mse, 16);
+                        hm2_w32(c, inst + 36, 0x00000112u);
+                        memcpy(c->mem_base + inst + 40,  "Mouse", 6);
+                        memcpy(c->mem_base + inst + 300, "Mouse", 6);
+                        uint32_t args[2] = { inst, pvref };
+                        hm2_rt_invoke_stdcall_callback(c, cb_va, 2, args);
+                    }
+                }
+                stdcall_ret(c, 5, 0); return;
+            }
+            case 7: stdcall_ret(c, 3, 0); return;
+            default: {
+                static const int argc_di8[11] = { 3,1,1, 4,5,2,3,3,4,6,5 };
+                stdcall_ret(c, (m >= 0 && m < 11) ? argc_di8[m] : 1, 0); return;
+            }
+        }
+    }
+
+    if (strncmp(sub, "DIDev_", 6) == 0) {
+        int m = atoi(sub + 6);
+        switch (m) {
+            case 0: if (arg32(c, 2)) hm2_w32(c, arg32(c, 2), self); stdcall_ret(c, 3, 0); return;
+            case 1: stdcall_ret(c, 1, 2); return;
+            case 2: stdcall_ret(c, 1, 0); return;
+            case 3: {
+                uint32_t caps = arg32(c, 1);
+                if (caps) {
+                    uint32_t csz = hm2_r32(c, caps);
+                    if (csz < 24 || csz > 64) csz = 44;
+                    memset(c->mem_base + caps, 0, csz);
+                    hm2_w32(c, caps + 0,  csz);
+                    hm2_w32(c, caps + 4,  1u);
+                    hm2_w32(c, caps + 8,  (tag == 2) ? 0x00000112u : 0x00000413u);
+                    hm2_w32(c, caps + 12, (tag == 2) ? 3u : 0u);
+                    hm2_w32(c, caps + 16, (tag == 2) ? 5u : 128u);
+                }
+                stdcall_ret(c, 2, 0); return;
+            }
+            case 4: { /* EnumObjects(this, lpCallback, pvRef, dwFlags) */
+                uint32_t cb_va = arg32(c, 1);
+                uint32_t pvref = arg32(c, 2);
+                if (cb_va) {
+                    uint32_t inst = hm2_rt_arena_alloc(c, 336);
+                    if (tag == 1) { /* Keyboard: enumerate DIK keys */
+                        static const uint8_t guid_key[16] = { 0x20,0x82,0x72,0x55, 0x3C,0xD3, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 };
+                        for (uint32_t dik = 1; dik <= 0xD3u; ++dik) {
+                            char kname[32];
+                            snprintf(kname, sizeof(kname), "Key %u", dik);
+                            memset(c->mem_base + inst, 0, 320);
+                            hm2_w32(c, inst + 0,  320u);
+                            memcpy(c->mem_base + inst + 4, guid_key, 16);
+                            hm2_w32(c, inst + 20, dik);
+                            hm2_w32(c, inst + 24, (dik << 8) | 0x04u /* DIDFT_PSHBUTTON */);
+                            memcpy(c->mem_base + inst + 32, kname, strlen(kname) + 1);
+                            uint32_t args[2] = { inst, pvref };
+                            if (hm2_rt_invoke_stdcall_callback(c, cb_va, 2, args) == 0) break;
+                        }
+                    } else if (tag == 2) { /* Mouse: X/Y/Z relative axes + 5 buttons */
+                        static const uint8_t guid_axes[3][16] = {
+                            { 0xE0,0x02,0x6D,0xA3, 0x3C,0xD3, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 },
+                            { 0xE1,0x02,0x6D,0xA3, 0x3C,0xD3, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 },
+                            { 0xE2,0x02,0x6D,0xA3, 0x3C,0xD3, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 }
+                        };
+                        static const char *ax_names[3] = { "X-axis", "Y-axis", "Wheel" };
+                        for (uint32_t a = 0; a < 3; ++a) {
+                            memset(c->mem_base + inst, 0, 320);
+                            hm2_w32(c, inst + 0,  320u);
+                            memcpy(c->mem_base + inst + 4, guid_axes[a], 16);
+                            hm2_w32(c, inst + 20, a * 4u);
+                            hm2_w32(c, inst + 24, (a << 8) | 0x01u /* DIDFT_RELAXIS */);
+                            memcpy(c->mem_base + inst + 32, ax_names[a], strlen(ax_names[a]) + 1);
+                            uint32_t args[2] = { inst, pvref };
+                            if (hm2_rt_invoke_stdcall_callback(c, cb_va, 2, args) == 0) break;
+                        }
+                        static const uint8_t guid_btn[16] = { 0xF0,0x02,0x6D,0xA3, 0x3C,0xD3, 0xCF,0x11, 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 };
+                        for (uint32_t b = 0; b < 5; ++b) {
+                            char bname[32];
+                            snprintf(bname, sizeof(bname), "Button %u", b);
+                            memset(c->mem_base + inst, 0, 320);
+                            hm2_w32(c, inst + 0,  320u);
+                            memcpy(c->mem_base + inst + 4, guid_btn, 16);
+                            hm2_w32(c, inst + 20, 12u + b);
+                            hm2_w32(c, inst + 24, ((b + 3u) << 8) | 0x04u /* DIDFT_PSHBUTTON */);
+                            memcpy(c->mem_base + inst + 32, bname, strlen(bname) + 1);
+                            uint32_t args[2] = { inst, pvref };
+                            if (hm2_rt_invoke_stdcall_callback(c, cb_va, 2, args) == 0) break;
+                        }
+                    }
+                }
+                stdcall_ret(c, 4, 0); return;
+            }
+            case 9: {
+                pump_js_input();
+                uint32_t cb = arg32(c, 1), ptr = arg32(c, 2);
+                if (ptr && cb > 0) {
+                    memset(c->mem_base + ptr, 0, cb);
+                    if (tag == 1) {
+                        uint32_t n = cb < 256 ? cb : 256;
+                        memcpy(c->mem_base + ptr, g_dik_state, n);
+                    } else if (tag == 2 && cb >= 16) {
+                        g_di9_mouse_calls++;
+                        hm2_w32(c, ptr + 0, (uint32_t)g_mouse_dx);
+                        hm2_w32(c, ptr + 4, (uint32_t)g_mouse_dy);
+                        hm2_w32(c, ptr + 8, (uint32_t)g_mouse_dz);
+                        g_mouse_dx = g_mouse_dy = g_mouse_dz = 0;
+                        uint32_t nbtn = (cb >= 20) ? 8u : 4u;
+                        memcpy(c->mem_base + ptr + 12, g_mouse_btns, nbtn);
+                    }
+                }
+                stdcall_ret(c, 3, 0); return;
+            }
+            case 10: {
+                pump_js_input();
+                uint32_t stride = arg32(c, 1), rgdod = arg32(c, 2), pdwInOut = arg32(c, 3), flags = arg32(c, 4);
+                if (stride < 16) stride = 16;
+                uint32_t max_items = pdwInOut ? hm2_r32(c, pdwInOut) : 0;
+                uint32_t written = 0;
+                bool peek = (flags & 1u) != 0;
+                if (tag == 1) {
+                    int h = g_dik_head;
+                    while (h != g_dik_tail && written < max_items) {
+                        if (rgdod) {
+                            uint32_t dst = rgdod + written * stride;
+                            memset(c->mem_base + dst, 0, stride);
+                            hm2_w32(c, dst + 0,  g_dik_queue[h].ofs);
+                            hm2_w32(c, dst + 4,  g_dik_queue[h].data);
+                            hm2_w32(c, dst + 8,  g_dik_queue[h].ts);
+                            hm2_w32(c, dst + 12, g_dik_queue[h].seq);
+                        }
+                        h = (h + 1) % DI_QUEUE_CAP;
+                        written++;
+                    }
+                    if (!peek) g_dik_head = h;
+                } else {
+                    int h = g_dim_head;
+                    while (h != g_dim_tail && written < max_items) {
+                        if (rgdod) {
+                            uint32_t dst = rgdod + written * stride;
+                            memset(c->mem_base + dst, 0, stride);
+                            hm2_w32(c, dst + 0,  g_dim_queue[h].ofs);
+                            hm2_w32(c, dst + 4,  g_dim_queue[h].data);
+                            hm2_w32(c, dst + 8,  g_dim_queue[h].ts);
+                            hm2_w32(c, dst + 12, g_dim_queue[h].seq);
+                        }
+                        h = (h + 1) % DI_QUEUE_CAP;
+                        written++;
+                    }
+                    if (!peek) g_dim_head = h;
+                }
+                if (pdwInOut) hm2_w32(c, pdwInOut, written);
+                stdcall_ret(c, 5, 0); return;
+            }
+            default: {
+                static const int argc_didev[32] = { 3,1,1, 2,4,3,3,1,1,3,5,2,2,3, 4,2,3,4,5,4,3,2,2,4,2,1,5,5,5,4,4,2 };
+                stdcall_ret(c, (m >= 0 && m < 32) ? argc_didev[m] : 1, 0); return;
+            }
+        }
+    }
+
+    if (strncmp(sub, "DS8_", 4) == 0) {
+        int m = atoi(sub + 4);
+        switch (m) {
+            case 0: if (arg32(c, 2)) hm2_w32(c, arg32(c, 2), self); stdcall_ret(c, 3, 0); return;
+            case 1: stdcall_ret(c, 1, 2); return;
+            case 2: stdcall_ret(c, 1, 0); return;
+            case 3: {
+                uint32_t desc32 = arg32(c, 1), ppbuf = arg32(c, 2);
+                uint32_t flags  = desc32 ? hm2_r32(c, desc32 + 4) : 0;
+                uint32_t bbytes = desc32 ? hm2_r32(c, desc32 + 8) : 0;
+                uint32_t wfx32  = desc32 ? hm2_r32(c, desc32 + 16) : 0;
+                if (bbytes == 0) bbytes = 32768u;
+                int slot = alloc_ds_slot();
+                g_ds_buf_bytes[slot] = bbytes;
+                g_ds_shadow_va[slot] = hm2_rt_arena_alloc(c, bbytes + 64);
+                if (g_ds_shadow_va[slot]) {
+                    uint16_t bits_init = (wfx32 != 0) ? hm2_r16(c, wfx32 + 14) : 16u;
+                    memset(c->mem_base + g_ds_shadow_va[slot], (bits_init == 8u) ? 0x80 : 0, bbytes);
+                }
+                if (!(flags & 1u /* DSBCAPS_PRIMARYBUFFER */) && wfx32 != 0) {
+                    uint16_t ch   = hm2_r16(c, wfx32 + 2);
+                    uint32_t srat = hm2_r32(c, wfx32 + 4);
+                    uint16_t bits = hm2_r16(c, wfx32 + 14);
+                    static bool s_logged_sb = false;
+                    if (!s_logged_sb) {
+                        s_logged_sb = true;
+                        printf("[HM2 AUDIO] First CreateSoundBuffer! slot=%d bytes=%u srate=%u ch=%u bits=%u flags=0x%X\n",
+                               slot, bbytes, srat, ch, bits, flags);
+                        fflush(stdout);
+                    }
+                    hm2_webaudio_create_slot((uint32_t)slot, g_ds_shadow_va[slot], bbytes,
+                                             srat, ch, bits,
+                                             (flags & 0x10u /* DSBCAPS_CTRL3D */) != 0,
+                                             (flags & 0x20000u /* DSBCAPS_MUTE3DATMAXDISTANCE */) != 0);
+                }
+                uint32_t bobj = create_com_obj(c, g_vt_dsbuf, (uint32_t)slot, flags);
+                if (ppbuf) hm2_w32(c, ppbuf, bobj);
+                stdcall_ret(c, 4, 0); return;
+            }
+            case 4: { /* GetCaps(this, pDSCaps) */
+                uint32_t caps = arg32(c, 1);
+                if (caps) {
+                    uint32_t gsz = hm2_r32(c, caps);
+                    if (gsz < 20 || gsz > 96) gsz = 96;
+                    uint32_t hc[24];
+                    memset(hc, 0, sizeof(hc));
+                    hc[0]  = gsz;
+                    hc[1]  = 0x00000F1Fu; /* PRIMARY + SECONDARY MONO/STEREO 8/16BIT + CONTINUOUSRATE */
+                    hc[2]  = 100u;        /* dwMinSecondarySampleRate */
+                    hc[3]  = 100000u;     /* dwMaxSecondarySampleRate */
+                    hc[4]  = 1u;          /* dwPrimaryBuffers */
+                    hc[5]  = 64u; hc[6]  = 64u; hc[7]  = 64u; /* MaxHwMixing */
+                    hc[8]  = 64u; hc[9]  = 64u; hc[10] = 64u; /* FreeHwMixing */
+                    hc[11] = 64u; hc[12] = 64u; hc[13] = 64u; /* MaxHw3D */
+                    hc[14] = 64u; hc[15] = 64u; hc[16] = 64u; /* FreeHw3D */
+                    hc[17] = 16u * 1024u * 1024u;             /* dwTotalHwMemBytes */
+                    hc[18] = 16u * 1024u * 1024u;             /* dwFreeHwMemBytes */
+                    memcpy(c->mem_base + caps, hc, gsz);
+                }
+                stdcall_ret(c, 2, 0); return;
+            }
+            case 5: {
+                uint32_t orig = arg32(c, 1), ppdup = arg32(c, 2);
+                uint32_t oslot = orig ? hm2_r32(c, orig + 8) : 0;
+                int nslot = alloc_ds_slot();
+                if (oslot > 0 && oslot < MAX_DS_BUFS) {
+                    uint32_t obytes = g_ds_buf_bytes[oslot] ? g_ds_buf_bytes[oslot] : 32768u;
+                    g_ds_buf_bytes[nslot] = obytes;
+                    g_ds_shadow_va[nslot] = hm2_rt_arena_alloc(c, obytes + 64);
+                    if (g_ds_shadow_va[oslot] && g_ds_shadow_va[nslot]) {
+                        memcpy(c->mem_base + g_ds_shadow_va[nslot], c->mem_base + g_ds_shadow_va[oslot], obytes);
+                    }
+                    g_ds_guest_vol[nslot] = g_ds_guest_vol[oslot];
+                    hm2_webaudio_dup_slot((uint32_t)nslot, oslot, g_ds_shadow_va[nslot]);
+                }
+                if (ppdup) hm2_w32(c, ppdup, create_com_obj(c, g_vt_dsbuf, (uint32_t)nslot, 0));
+                stdcall_ret(c, 3, 0); return;
+            }
+            case 6: stdcall_ret(c, 3, 0); return;
+            case 8: if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), 0x4u); stdcall_ret(c, 2, 0); return;
+            case 9: case 10: stdcall_ret(c, 2, 0); return;
+            case 11: if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), 0); stdcall_ret(c, 2, 0); return;
+            default: stdcall_ret(c, 1, 0); return;
+        }
+    }
+
+    if (strncmp(sub, "DSB_", 4) == 0) {
+        int m = atoi(sub + 4);
+        uint32_t s = (tag > 0 && tag < MAX_DS_BUFS) ? tag : 0u;
+        switch (m) {
+            case 0: {
+                uint32_t riid = arg32(c, 1), ppv = arg32(c, 2);
+                uint32_t d0 = riid ? hm2_r32(c, riid) : 0;
+                if (d0 == 0x279AFA84u) {
+                    if (s) g_ds_refcnt[s]++;
+                    if (ppv) hm2_w32(c, ppv, create_com_obj(c, g_vt_ds3dl, tag, 0));
+                    stdcall_ret(c, 3, 0); return;
+                }
+                if (d0 == 0x279AFA86u) {
+                    if (s) g_ds_refcnt[s]++;
+                    if (ppv) hm2_w32(c, ppv, create_com_obj(c, g_vt_ds3db, tag, 0));
+                    stdcall_ret(c, 3, 0); return;
+                }
+                if (d0 == 0xB0210783u) {
+                    if (s) g_ds_refcnt[s]++;
+                    if (ppv) hm2_w32(c, ppv, create_com_obj(c, g_vt_dsnotify, tag, 0));
+                    stdcall_ret(c, 3, 0); return;
+                }
+                if (d0 == 0x279AFA85u || d0 == 0x6825A449u || d0 == 0x00000000u) {
+                    if (s) g_ds_refcnt[s]++;
+                    if (ppv) hm2_w32(c, ppv, self);
+                    stdcall_ret(c, 3, 0); return;
+                }
+                if (ppv) hm2_w32(c, ppv, 0);
+                stdcall_ret(c, 3, 0x80004002u); return;
+            }
+            case 1: stdcall_ret(c, 1, (uint32_t)(s ? ++g_ds_refcnt[s] : 1)); return;
+            case 2: {
+                int32_t rc = s ? --g_ds_refcnt[s] : 0;
+                if (s && rc <= 0) release_ds_slot(s);
+                stdcall_ret(c, 1, (rc > 0) ? (uint32_t)rc : 0u); return;
+            }
+            case 3: { /* GetCaps(this, pDSBCaps) */
+                uint32_t pcaps = arg32(c, 1);
+                if (pcaps) {
+                    uint32_t gsz = hm2_r32(c, pcaps);
+                    if (gsz < 16 || gsz > 20) gsz = 20;
+                    hm2_w32(c, pcaps + 0, gsz);
+                    hm2_w32(c, pcaps + 4, 0x000100E2u); /* CTRL3D|CTRLFREQ|CTRLPAN|CTRLVOLUME|LOCSOFTWARE */
+                    hm2_w32(c, pcaps + 8, g_ds_buf_bytes[s]);
+                }
+                stdcall_ret(c, 2, 0); return;
+            }
+            case 4: {
+                uint32_t pplay = arg32(c, 1), pwrite = arg32(c, 2);
+                uint32_t play = 0, write = 0;
+                hm2_webaudio_get_pos(s, &play, &write);
+                if (pplay) hm2_w32(c, pplay, play);
+                if (pwrite) hm2_w32(c, pwrite, write);
+                stdcall_ret(c, 3, 0); return;
+            }
+            case 5: { /* GetFormat(this, pwfx, dwSizeAllocated, pdwSizeWritten) */
+                uint32_t pwfx = arg32(c, 1), sz = arg32(c, 2), pwritten = arg32(c, 3);
+                if (pwfx && sz >= 16) {
+                    uint32_t sr = 44100u;
+                    uint16_t ch = 2u, bits = 16u;
+                    hm2_webaudio_get_format(s, &sr, &ch, &bits);
+                    uint16_t blk = (uint16_t)(ch * (bits / 8u));
+                    if (blk == 0) blk = 4u;
+                    uint32_t bps = sr * (uint32_t)blk;
+                    uint8_t wfx[18];
+                    memset(wfx, 0, sizeof(wfx));
+                    wfx[0] = 1;
+                    memcpy(wfx + 2,  &ch,   2);
+                    memcpy(wfx + 4,  &sr,   4);
+                    memcpy(wfx + 8,  &bps,  4);
+                    memcpy(wfx + 12, &blk,  2);
+                    memcpy(wfx + 14, &bits, 2);
+                    memcpy(c->mem_base + pwfx, wfx, (sz >= 18) ? 18 : 16);
+                }
+                if (pwritten) hm2_w32(c, pwritten, (sz >= 18 || pwfx == 0) ? 18u : 16u);
+                stdcall_ret(c, 4, 0); return;
+            }
+            case 6: if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), (uint32_t)g_ds_guest_vol[s]); stdcall_ret(c, 2, 0); return;
+            case 7: if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), 0); stdcall_ret(c, 2, 0); return;
+            case 8: if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), hm2_webaudio_get_freq(s)); stdcall_ret(c, 2, 0); return;
+            case 9: if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), hm2_webaudio_is_playing(s) ? (hm2_webaudio_is_looping(s) ? 5u : 1u) : 0u); stdcall_ret(c, 2, 0); return;
+            case 10: stdcall_ret(c, 3, 0); return;
+            case 11: {
+                uint32_t off = arg32(c, 1), bytes = arg32(c, 2);
+                uint32_t ppv1 = arg32(c, 3), pdw1 = arg32(c, 4), ppv2 = arg32(c, 5), pdw2 = arg32(c, 6);
+                uint32_t flg = arg32(c, 7);
+                if (g_ds_buf_bytes[s] == 0) g_ds_buf_bytes[s] = 32768u;
+                uint32_t bsz = g_ds_buf_bytes[s];
+                if (flg & 1u /* DSBLOCK_FROMWRITECURSOR */) {
+                    uint32_t pl = 0, wr = 0;
+                    hm2_webaudio_get_pos(s, &pl, &wr);
+                    off = wr;
+                }
+                if (flg & 2u /* DSBLOCK_ENTIREBUFFER */) { off = 0; bytes = bsz; }
+                off %= bsz;
+                if (bytes == 0 || bytes > bsz) bytes = bsz;
+                uint32_t len1 = (off + bytes <= bsz) ? bytes : (bsz - off);
+                uint32_t len2 = bytes - len1;
+                g_ds_lock_off1[s] = off;
+                if (ppv1) hm2_w32(c, ppv1, g_ds_shadow_va[s] + off);
+                if (pdw1) hm2_w32(c, pdw1, len1);
+                if (ppv2) hm2_w32(c, ppv2, len2 ? g_ds_shadow_va[s] : 0);
+                if (pdw2) hm2_w32(c, pdw2, len2);
+                stdcall_ret(c, 8, 0); return;
+            }
+            case 12: hm2_webaudio_play(s, (arg32(c, 3) & 1u) != 0); stdcall_ret(c, 4, 0); return;
+            case 13: hm2_webaudio_set_pos(s, arg32(c, 1)); stdcall_ret(c, 2, 0); return;
+            case 14: stdcall_ret(c, 2, 0); return;
+            case 15: if (s) { g_ds_guest_vol[s] = (int32_t)arg32(c, 1); hm2_webaudio_set_volume(s, g_ds_guest_vol[s]); } stdcall_ret(c, 2, 0); return;
+            case 16: if (s) hm2_webaudio_set_pan(s, (int32_t)arg32(c, 1)); stdcall_ret(c, 2, 0); return;
+            case 17: if (s) hm2_webaudio_set_freq(s, arg32(c, 1)); stdcall_ret(c, 2, 0); return;
+            case 18: hm2_webaudio_stop(s); stdcall_ret(c, 1, 0); return;
+            case 20: stdcall_ret(c, 1, 0); return;
+            case 19: stdcall_ret(c, 5, 0); return;
+            case 21: case 22: stdcall_ret(c, 4, 0); return;
+            case 23: stdcall_ret(c, 5, 0x80004002u); return;
+            default: stdcall_ret(c, 1, 0); return;
+        }
+    }
+
+    if (strncmp(sub, "DSNotify_", 9) == 0) {
+        int m = atoi(sub + 9);
+        uint32_t s = (tag > 0 && tag < MAX_DS_BUFS) ? tag : 0u;
+        if (m == 0) { if (s) g_ds_refcnt[s]++; if (arg32(c,2)) hm2_w32(c, arg32(c,2), self); stdcall_ret(c, 3, 0); return; }
+        if (m == 1) { stdcall_ret(c, 1, (uint32_t)(s ? ++g_ds_refcnt[s] : 1)); return; }
+        if (m == 2) { int32_t rc = s ? --g_ds_refcnt[s] : 0; if (s && rc <= 0) release_ds_slot(s); stdcall_ret(c, 1, (rc > 0) ? (uint32_t)rc : 0u); return; }
+        if (m == 3) {
+            uint32_t cnt = arg32(c, 1), arr = arg32(c, 2);
+            if (s && cnt > 0 && cnt <= 16 && arr) {
+                uint32_t offs[16], evs[16];
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    offs[i] = hm2_r32(c, arr + i * 8u + 0u);
+                    evs[i]  = hm2_r32(c, arr + i * 8u + 4u);
+                }
+                hm2_webaudio_set_notify(s, (int)cnt, offs, evs);
+            }
+            stdcall_ret(c, 3, 0); return;
+        }
+        stdcall_ret(c, 1, 0); return;
+    }
+
+    if (strncmp(sub, "DS3DB_", 6) == 0) {
+        static const int argc_3db[21] = { 3,1,1, 2,3,2,2,2,2,2,2,2, 3,4,5,3,3,3,3,5,5 };
+        int m = atoi(sub + 6);
+        uint32_t s = (tag > 0 && tag < MAX_DS_BUFS) ? tag : 0u;
+        if (m == 0) { if (s) g_ds_refcnt[s]++; if (arg32(c,2)) hm2_w32(c, arg32(c,2), self); stdcall_ret(c, 3, 0); return; }
+        if (m == 1) { stdcall_ret(c, 1, (uint32_t)(s ? ++g_ds_refcnt[s] : 1)); return; }
+        if (m == 2) { int32_t rc = s ? --g_ds_refcnt[s] : 0; if (s && rc <= 0) release_ds_slot(s); stdcall_ret(c, 1, (rc > 0) ? (uint32_t)rc : 0u); return; }
+        if (s) {
+            if (m == 3 && arg32(c, 1)) { /* GetAllParameters */
+                uint32_t p = arg32(c, 1);
+                memset(c->mem_base + p, 0, 64);
+                hm2_w32(c,  p + 0,  64u);
+                hm2_wf32(c, p + 4,  g_ds_pos_x[s]);
+                hm2_wf32(c, p + 8,  g_ds_pos_y[s]);
+                hm2_wf32(c, p + 12, g_ds_pos_z[s]);
+                hm2_w32(c,  p + 28, 360u);
+                hm2_w32(c,  p + 32, 360u);
+                hm2_wf32(c, p + 44, 1.0f);
+                hm2_wf32(c, p + 52, g_ds_min_dist[s]);
+                hm2_wf32(c, p + 56, g_ds_max_dist[s]);
+                hm2_w32(c,  p + 60, g_ds_mode_3d[s]);
+            } else if (m == 4) {
+                if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), 360u);
+                if (arg32(c, 2)) hm2_w32(c, arg32(c, 2), 360u);
+            } else if (m == 5 && arg32(c, 1)) {
+                hm2_wf32(c, arg32(c, 1) + 0, 0.0f); hm2_wf32(c, arg32(c, 1) + 4, 0.0f); hm2_wf32(c, arg32(c, 1) + 8, 1.0f);
+            } else if (m == 6 && arg32(c, 1)) {
+                hm2_w32(c, arg32(c, 1), 0u);
+            } else if (m == 7 && arg32(c, 1)) {
+                hm2_wf32(c, arg32(c, 1), g_ds_max_dist[s]);
+            } else if (m == 8 && arg32(c, 1)) {
+                hm2_wf32(c, arg32(c, 1), g_ds_min_dist[s]);
+            } else if (m == 9 && arg32(c, 1)) {
+                hm2_w32(c, arg32(c, 1), g_ds_mode_3d[s]);
+            } else if (m == 10 && arg32(c, 1)) {
+                hm2_wf32(c, arg32(c, 1) + 0, g_ds_pos_x[s]);
+                hm2_wf32(c, arg32(c, 1) + 4, g_ds_pos_y[s]);
+                hm2_wf32(c, arg32(c, 1) + 8, g_ds_pos_z[s]);
+            } else if (m == 11 && arg32(c, 1)) {
+                memset(c->mem_base + arg32(c, 1), 0, 12);
+            } else if (m == 12 && arg32(c, 1)) {
+                uint32_t p = arg32(c, 1);
+                g_ds_pos_x[s]    = hm2_rf32(c, p + 4);
+                g_ds_pos_y[s]    = hm2_rf32(c, p + 8);
+                g_ds_pos_z[s]    = hm2_rf32(c, p + 12);
+                g_ds_min_dist[s] = hm2_rf32(c, p + 52);
+                g_ds_max_dist[s] = hm2_rf32(c, p + 56);
+                g_ds_mode_3d[s]  = hm2_r32(c, p + 60);
+                hm2_webaudio_set_3d_params(s, g_ds_pos_x[s], g_ds_pos_y[s], g_ds_pos_z[s],
+                                           g_ds_min_dist[s], g_ds_max_dist[s], g_ds_mode_3d[s], arg32(c, 2) == 0);
+            } else if (m == 16) {
+                g_ds_max_dist[s] = argf32(c, 1);
+                hm2_webaudio_set_3d_params(s, g_ds_pos_x[s], g_ds_pos_y[s], g_ds_pos_z[s],
+                                           g_ds_min_dist[s], g_ds_max_dist[s], g_ds_mode_3d[s], arg32(c, 2) == 0);
+            } else if (m == 17) {
+                g_ds_min_dist[s] = argf32(c, 1);
+                hm2_webaudio_set_3d_params(s, g_ds_pos_x[s], g_ds_pos_y[s], g_ds_pos_z[s],
+                                           g_ds_min_dist[s], g_ds_max_dist[s], g_ds_mode_3d[s], arg32(c, 2) == 0);
+            } else if (m == 18) {
+                g_ds_mode_3d[s] = arg32(c, 1);
+                hm2_webaudio_set_3d_params(s, g_ds_pos_x[s], g_ds_pos_y[s], g_ds_pos_z[s],
+                                           g_ds_min_dist[s], g_ds_max_dist[s], g_ds_mode_3d[s], arg32(c, 2) == 0);
+            } else if (m == 19) {
+                g_ds_pos_x[s] = argf32(c, 1); g_ds_pos_y[s] = argf32(c, 2); g_ds_pos_z[s] = argf32(c, 3);
+                hm2_webaudio_set_3d_params(s, g_ds_pos_x[s], g_ds_pos_y[s], g_ds_pos_z[s],
+                                           g_ds_min_dist[s], g_ds_max_dist[s], g_ds_mode_3d[s], arg32(c, 4) == 0);
+            }
+        }
+        stdcall_ret(c, (m >= 0 && m < 21) ? argc_3db[m] : 1, 0); return;
+    }
+    if (strncmp(sub, "DS3DL_", 6) == 0) {
+        static const int argc_3dl[18] = { 3,1,1, 2,2,2,3,2,2,2, 3,3,3,8,5,3,5,1 };
+        int m = atoi(sub + 6);
+        uint32_t s = (tag > 0 && tag < MAX_DS_BUFS) ? tag : 0u;
+        if (m == 0) { if (s) g_ds_refcnt[s]++; if (arg32(c,2)) hm2_w32(c, arg32(c,2), self); stdcall_ret(c, 3, 0); return; }
+        if (m == 1) { stdcall_ret(c, 1, (uint32_t)(s ? ++g_ds_refcnt[s] : 1)); return; }
+        if (m == 2) { int32_t rc = s ? --g_ds_refcnt[s] : 0; if (s && rc <= 0) release_ds_slot(s); stdcall_ret(c, 1, (rc > 0) ? (uint32_t)rc : 0u); return; }
+        if (m == 3 && arg32(c, 1)) { /* GetAllParameters */
+            uint32_t p = arg32(c, 1);
+            memset(c->mem_base + p, 0, 64);
+            hm2_w32(c,  p + 0,  64u);
+            hm2_wf32(c, p + 4,  g_ds_lis_pos[0]);   hm2_wf32(c, p + 8,  g_ds_lis_pos[1]);   hm2_wf32(c, p + 12, g_ds_lis_pos[2]);
+            hm2_wf32(c, p + 28, g_ds_lis_front[0]); hm2_wf32(c, p + 32, g_ds_lis_front[1]); hm2_wf32(c, p + 36, g_ds_lis_front[2]);
+            hm2_wf32(c, p + 40, g_ds_lis_top[0]);   hm2_wf32(c, p + 44, g_ds_lis_top[1]);   hm2_wf32(c, p + 48, g_ds_lis_top[2]);
+            hm2_wf32(c, p + 52, 1.0f);
+            hm2_wf32(c, p + 56, g_ds_lis_rolloff);
+            hm2_wf32(c, p + 60, 1.0f);
+        } else if (m == 4 && arg32(c, 1)) {
+            hm2_wf32(c, arg32(c, 1), 1.0f);
+        } else if (m == 5 && arg32(c, 1)) {
+            hm2_wf32(c, arg32(c, 1), 1.0f);
+        } else if (m == 6) {
+            if (arg32(c, 1)) { hm2_wf32(c, arg32(c,1)+0, g_ds_lis_front[0]); hm2_wf32(c, arg32(c,1)+4, g_ds_lis_front[1]); hm2_wf32(c, arg32(c,1)+8, g_ds_lis_front[2]); }
+            if (arg32(c, 2)) { hm2_wf32(c, arg32(c,2)+0, g_ds_lis_top[0]);   hm2_wf32(c, arg32(c,2)+4, g_ds_lis_top[1]);   hm2_wf32(c, arg32(c,2)+8, g_ds_lis_top[2]); }
+        } else if (m == 7 && arg32(c, 1)) {
+            hm2_wf32(c, arg32(c,1)+0, g_ds_lis_pos[0]); hm2_wf32(c, arg32(c,1)+4, g_ds_lis_pos[1]); hm2_wf32(c, arg32(c,1)+8, g_ds_lis_pos[2]);
+        } else if (m == 8 && arg32(c, 1)) {
+            hm2_wf32(c, arg32(c, 1), g_ds_lis_rolloff);
+        } else if (m == 9 && arg32(c, 1)) {
+            memset(c->mem_base + arg32(c, 1), 0, 12);
+        } else if (m == 10 && arg32(c, 1)) {
+            uint32_t p = arg32(c, 1);
+            g_ds_lis_pos[0] = hm2_rf32(c, p+4);  g_ds_lis_pos[1] = hm2_rf32(c, p+8);  g_ds_lis_pos[2] = hm2_rf32(c, p+12);
+            g_ds_lis_front[0] = hm2_rf32(c, p+28); g_ds_lis_front[1] = hm2_rf32(c, p+32); g_ds_lis_front[2] = hm2_rf32(c, p+36);
+            g_ds_lis_top[0] = hm2_rf32(c, p+40);   g_ds_lis_top[1] = hm2_rf32(c, p+44);   g_ds_lis_top[2] = hm2_rf32(c, p+48);
+            g_ds_lis_rolloff = hm2_rf32(c, p+56);
+            hm2_webaudio_set_listener(g_ds_lis_pos[0], g_ds_lis_pos[1], g_ds_lis_pos[2],
+                                      g_ds_lis_front[0], g_ds_lis_front[1], g_ds_lis_front[2],
+                                      g_ds_lis_top[0], g_ds_lis_top[1], g_ds_lis_top[2],
+                                      g_ds_lis_rolloff, arg32(c, 2) == 0);
+        } else if (m == 13) {
+            g_ds_lis_front[0] = argf32(c,1); g_ds_lis_front[1] = argf32(c,2); g_ds_lis_front[2] = argf32(c,3);
+            g_ds_lis_top[0]   = argf32(c,4); g_ds_lis_top[1]   = argf32(c,5); g_ds_lis_top[2]   = argf32(c,6);
+            hm2_webaudio_set_listener(g_ds_lis_pos[0], g_ds_lis_pos[1], g_ds_lis_pos[2],
+                                      g_ds_lis_front[0], g_ds_lis_front[1], g_ds_lis_front[2],
+                                      g_ds_lis_top[0], g_ds_lis_top[1], g_ds_lis_top[2],
+                                      g_ds_lis_rolloff, arg32(c, 7) == 0);
+        } else if (m == 14) {
+            g_ds_lis_pos[0] = argf32(c,1); g_ds_lis_pos[1] = argf32(c,2); g_ds_lis_pos[2] = argf32(c,3);
+            hm2_webaudio_set_listener(g_ds_lis_pos[0], g_ds_lis_pos[1], g_ds_lis_pos[2],
+                                      g_ds_lis_front[0], g_ds_lis_front[1], g_ds_lis_front[2],
+                                      g_ds_lis_top[0], g_ds_lis_top[1], g_ds_lis_top[2],
+                                      g_ds_lis_rolloff, arg32(c, 4) == 0);
+        } else if (m == 15) {
+            g_ds_lis_rolloff = argf32(c, 1);
+            hm2_webaudio_set_listener(g_ds_lis_pos[0], g_ds_lis_pos[1], g_ds_lis_pos[2],
+                                      g_ds_lis_front[0], g_ds_lis_front[1], g_ds_lis_front[2],
+                                      g_ds_lis_top[0], g_ds_lis_top[1], g_ds_lis_top[2],
+                                      g_ds_lis_rolloff, arg32(c, 2) == 0);
+        } else if (m == 17) {
+            hm2_webaudio_set_listener(g_ds_lis_pos[0], g_ds_lis_pos[1], g_ds_lis_pos[2],
+                                      g_ds_lis_front[0], g_ds_lis_front[1], g_ds_lis_front[2],
+                                      g_ds_lis_top[0], g_ds_lis_top[1], g_ds_lis_top[2],
+                                      g_ds_lis_rolloff, true);
+        }
+        stdcall_ret(c, (m >= 0 && m < 18) ? argc_3dl[m] : 1, 0); return;
+    }
+
+    stdcall_ret(c, 1, 0);
+}
+
+/* ============================================================================
+ * Virtual Hitman2.ini & POSIX Path Normalization
+ * ============================================================================ */
+static uint8_t *build_virtual_hitman2_ini(const Hm2Config *cfg, const char *scene_override, size_t *out_len) {
+    char buf[2048];
+    int q = cfg ? cfg->gfx_quality : 0;
+    int shadow_detail = (q <= 0) ? 0 : ((q == 1) ? 1 : 2);
+    int lod           = (q <= 0) ? 0 : 1;
+    int weather       = (q <= 0) ? 0 : 1;
+    const char *draw_dist = (q <= 0) ? "0.750000" : ((q == 1) ? "1.000000" : "1.200000");
+    int n = snprintf(buf, sizeof(buf),
+        "DefaultScene=%s\r\n"
+        "SoundDll SoundEngine.dll\r\n"
+        "ScriptDll SDL_Engine.dll\r\n"
+        "ScriptIfDll ScriptInterfaces.dll\r\n"
+        "DrawDll RenderOpenGL.dll\r\n"
+        "LocaleFile=Locale\\English.xml\r\n"
+        "AutoDumpName ScreenDump0000.jpg\r\n"
+        "ColorDepth 32\r\n"
+        "ErrorLog error.log\r\n"
+        "EnableConsole\r\n"
+        "Antialias 0\r\n"
+        "ShadowDetail %d\r\n"
+        "TextureResolution 0\r\n"
+        "DisableTrilinearFiltering %d\r\n"
+        "UseDirectInputMouse\r\n"
+        "UseDirectInputKeyboard\r\n"
+        "HeroControlMode 1\r\n"
+        "MouseSpeed 1.000000\r\n"
+        "SpeechVolume 100\r\n"
+        "MusicVolume 100\r\n"
+        "SoundEffectsVolume 100\r\n"
+        "ConfigFile=Keyboard.cfg\r\n"
+        "DisablePolyLimit\r\n"
+        "UseEAX 0\r\n"
+        "Resolution %dx%d\r\n"
+        "DisableHWTnL 0\r\n"
+        "Window 1\r\n"
+        "EnableP5 0\r\n"
+        "NumSoundBuffers 16\r\n"
+        "DrawDistance %s\r\n"
+        "LevelOfDetail %d\r\n"
+        "Subtitles 1\r\n"
+        "WeatherEffects %d\r\n"
+        "GammaValue 1.000000\r\n"
+        "SoundRender DirectSound\r\n"
+        "Anisotropy 0\r\n",
+        (scene_override && scene_override[0]) ? scene_override : "AllLevels/Logos.gms",
+        shadow_detail, (q <= 0) ? 1 : 0, cfg->width, cfg->height, draw_dist, lod, weather);
+    uint8_t *out = (uint8_t *)malloc((size_t)n + 1);
+    memcpy(out, buf, (size_t)n + 1);
+    *out_len = (size_t)n;
+    return out;
+}
+
+static void normalize_rel_path(const Hm2CpuState *c, const char *in_path, char out_rel[HM2_MAX_PATH]) {
+    if (!in_path) { out_rel[0] = '\0'; return; }
+    while (*in_path == ' ' || *in_path == '"') in_path++;
+    /* Strip synthetic Windows drive prefix e.g. C:\hm2\game_files\ */
+    if (isalpha((unsigned char)in_path[0]) && in_path[1] == ':') in_path += 2;
+    while (*in_path == '\\' || *in_path == '/') in_path++;
+    while (in_path[0] == '.' && (in_path[1] == '\\' || in_path[1] == '/')) in_path += 2;
+    while (*in_path == '\\' || *in_path == '/') in_path++;
+
+    if (hm2_strnicmp(in_path, "hm2\\game_files\\", 15) == 0 || hm2_strnicmp(in_path, "hm2/game_files/", 15) == 0) {
+        in_path += 15;
+    } else if (hm2_strnicmp(in_path, "hm2\\user_data\\", 14) == 0 || hm2_strnicmp(in_path, "hm2/user_data/", 14) == 0) {
+        in_path += 14;
+    }
+    size_t g_len = strlen(c->cfg->game_dir);
+    if (g_len > 0 && hm2_strnicmp(in_path, c->cfg->game_dir, g_len) == 0 && (in_path[g_len] == '\\' || in_path[g_len] == '/')) {
+        in_path += g_len + 1;
+    }
+    size_t u_len = strlen(c->cfg->userdata_dir);
+    if (u_len > 0 && hm2_strnicmp(in_path, c->cfg->userdata_dir, u_len) == 0 && (in_path[u_len] == '\\' || in_path[u_len] == '/')) {
+        in_path += u_len + 1;
+    }
+    while (*in_path == '\\' || *in_path == '/') in_path++;
+
+    size_t oi = 0;
+    for (size_t i = 0; in_path[i] && oi + 1 < HM2_MAX_PATH; ++i) {
+        char ch = (in_path[i] == '\\') ? '/' : in_path[i];
+        if (ch == '.' && in_path[i + 1] == '.' &&
+            (i == 0 || in_path[i - 1] == '\\' || in_path[i - 1] == '/') &&
+            (in_path[i + 2] == '\0' || in_path[i + 2] == '\\' || in_path[i + 2] == '/')) {
+            i++;
+            if (in_path[i + 1] == '\\' || in_path[i + 1] == '/') i++;
+            continue;
+        }
+        out_rel[oi++] = ch;
+    }
+    while (oi > 0 && (out_rel[oi - 1] == ' ' || out_rel[oi - 1] == '"' || out_rel[oi - 1] == '\r' || out_rel[oi - 1] == '\n')) {
+        oi--;
+    }
+    out_rel[oi] = '\0';
+}
+
+static void make_userdata_path(const Hm2CpuState *c, const char *guest_path, char out_path[HM2_MAX_PATH]) {
+    char rel[HM2_MAX_PATH];
+    normalize_rel_path(c, guest_path, rel);
+    snprintf(out_path, HM2_MAX_PATH, "%s/%s", c->cfg->userdata_dir, rel);
+    hm2_normalize_slashes(out_path);
+}
+
+static void ensure_parent_dirs_posix(const char *full_path) {
+    char tmp[HM2_MAX_PATH];
+    snprintf(tmp, sizeof(tmp), "%s", full_path);
+    char *slash = strrchr(tmp, '/');
+    if (slash && slash > tmp) {
+        *slash = '\0';
+        hm2_mkdir_p(tmp);
+    }
+}
+
+/* ============================================================================
+ * Threading & Sync Primitives
+ * ============================================================================ */
+#define HM2_CS_CAP  4096
+#define HM2_CS_MASK (HM2_CS_CAP - 1)
+static volatile uint32_t g_cs_va[HM2_CS_CAP];
+static Hm2Mutex          g_cs_host[HM2_CS_CAP];
+static Hm2Mutex          g_cs_table_lock;
+
+static inline Hm2Mutex *get_or_init_cs(uint32_t guest_va) {
+    if (!guest_va) guest_va = 1u;
+    uint32_t s = (guest_va * 2654435761u) >> 20;
+    for (int p = 0; p < HM2_CS_CAP; ++p) {
+        uint32_t idx = (s + (uint32_t)p) & HM2_CS_MASK;
+        uint32_t v = g_cs_va[idx];
+        if (v == guest_va) return &g_cs_host[idx];
+        if (v == 0) break;
+    }
+    hm2_mutex_lock(&g_cs_table_lock);
+    for (int p = 0; p < HM2_CS_CAP; ++p) {
+        uint32_t idx = (s + (uint32_t)p) & HM2_CS_MASK;
+        uint32_t v = g_cs_va[idx];
+        if (v == guest_va) {
+            hm2_mutex_unlock(&g_cs_table_lock);
+            return &g_cs_host[idx];
+        }
+        if (v == 0) {
+            hm2_mutex_init(&g_cs_host[idx]);
+            hm2_memory_barrier();
+            g_cs_va[idx] = guest_va;
+            hm2_mutex_unlock(&g_cs_table_lock);
+            return &g_cs_host[idx];
+        }
+    }
+    hm2_mutex_unlock(&g_cs_table_lock);
+    return &g_cs_host[0];
+}
+
+/* ============================================================================
+ * Guest Worker Threads (Real OS/WebWorker pthreads when HM2_HAVE_PTHREADS=1)
+ * ============================================================================ */
+#define MAX_COOP_THREADS 8
+#define MAX_TLS_SLOTS    64
+typedef struct CoopThread {
+    Hm2CpuState cpu;
+    uint32_t    handle;
+    bool        used;
+    bool        active;
+    bool        finished;
+    bool        in_timed_wait;
+    double      wait_until_ms;
+#if HM2_HAVE_PTHREADS
+    pthread_t   pt;
+    bool        suspended;
+    bool        terminated;
+#endif
+} CoopThread;
+
+static CoopThread g_coop_threads[MAX_COOP_THREADS];
+static uint32_t   g_coop_exit_va = 0;
+#if !HM2_HAVE_PTHREADS
+static bool       g_in_coop_step = false;
+#endif
+static bool       g_tls_used[MAX_TLS_SLOTS];
+static uint32_t   g_tls_values[MAX_COOP_THREADS + 1][MAX_TLS_SLOTS];
+
+static inline CoopThread *find_coop_by_cpu(const Hm2CpuState *c) {
+    for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+        if (&g_coop_threads[i].cpu == c) return &g_coop_threads[i];
+    }
+    return NULL;
+}
+
+static inline int get_tls_thread_idx(const Hm2CpuState *c) {
+    for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+        if (&g_coop_threads[i].cpu == c) return i + 1;
+    }
+    return 0;
+}
+
+static double g_prof_audio_ms = 0.0;
+static double g_prof_coop_ms  = 0.0;
+static double g_prof_yield_ms = 0.0;
+
+#if HM2_HAVE_PTHREADS
+static void *worker_pthread_entry(void *arg) {
+    /* Pin guest background worker threads onto MediaTek's Cortex-A55 LITTLE cores! */
+    hm2_mtk_pin_little_cores();
+    CoopThread *t = (CoopThread *)arg;
+    pthread_mutex_lock(&g_ev_mtx);
+    while (t->suspended && !t->terminated && !g_bridge_shutting_down) {
+        pthread_cond_wait(&g_ev_cv, &g_ev_mtx);
+    }
+    pthread_mutex_unlock(&g_ev_mtx);
+
+    if (!t->terminated && !g_bridge_shutting_down) {
+        t->cpu.halted      = false;
+        t->cpu.step_budget = 0;
+        hm2_x86_run_until_sentinel(&t->cpu, t->cpu.eip, g_coop_exit_va);
+        if (t->cpu.eip != g_coop_exit_va) {
+            fprintf(stderr, "[HM2 WORKER EXIT] tid=%d eip=0x%08X sym=%s thunk=%s\n",
+                    t->cpu.thread_id, t->cpu.eip, t->cpu.last_symbol,
+                    t->cpu.last_thunk_ptr ? t->cpu.last_thunk_ptr : "");
+            fflush(stderr);
+        }
+    }
+
+    pthread_mutex_lock(&g_ev_mtx);
+    t->finished = true;
+    t->active   = false;
+    int hi = lookup_handle_idx(t->handle);
+    if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT) {
+        g_hdl_event_sig[hi] = true;
+        pthread_cond_broadcast(&g_ev_cv);
+    }
+    pthread_mutex_unlock(&g_ev_mtx);
+    return NULL;
+}
+
+static void step_coop_threads(void) { /* No-op: worker threads run on real pthreads */ }
+void hm2_step_coop_threads(void)    { /* No-op: worker threads run on real pthreads */ }
+#else
+static void step_coop_threads(void) {
+    if (g_in_coop_step) return;
+    g_in_coop_step = true;
+    double now_ms = emscripten_get_now();
+    for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+        CoopThread *t = &g_coop_threads[i];
+        if (!t->used || !t->active || t->finished) continue;
+        if (!t->in_timed_wait && t->wait_until_ms > 0.0) {
+            if (now_ms < t->wait_until_ms) continue;
+            t->wait_until_ms = 0.0;
+        }
+        t->cpu.halted      = false;
+        t->cpu.step_budget = t->cpu.instructions_retired + 262144ULL;
+        hm2_x86_run_until_sentinel(&t->cpu, t->cpu.eip, g_coop_exit_va);
+        if (t->finished || t->cpu.eip == g_coop_exit_va) {
+            t->finished      = true;
+            t->active        = false;
+            t->in_timed_wait = false;
+            t->wait_until_ms = 0.0;
+            int hi = lookup_handle_idx(t->handle);
+            if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT) g_hdl_event_sig[hi] = true;
+        }
+    }
+    g_prof_coop_ms += (emscripten_get_now() - now_ms);
+    g_in_coop_step = false;
+}
+
+void hm2_step_coop_threads(void) {
+    if (g_audio_notify_fired) {
+        g_audio_notify_fired = false;
+        step_coop_threads();
+    } else {
+        step_coop_threads();
+    }
+}
+#endif
+
+void hm2_pump_audio_and_threads(void) {
+    double t0 = emscripten_get_now();
+    hm2_webaudio_pump();
+    g_prof_audio_ms += (emscripten_get_now() - t0);
+#if !HM2_HAVE_PTHREADS
+    if (g_audio_notify_fired) {
+        g_audio_notify_fired = false;
+        step_coop_threads();
+    }
+#endif
+}
+
+/* ============================================================================
+ * Bridge Lifecycle & SwapBuffers
+ * ============================================================================ */
+void hm2_mods_on_player_update(Hm2CpuState *cpu) { (void)cpu; }
+
+static Hm2AndroidTelemetry g_hud_tel;
+static Hm2Mutex            g_hud_mtx;
+
+void hm2_android_get_telemetry(Hm2AndroidTelemetry *out_tel) {
+    if (!out_tel) return;
+    hm2_mutex_lock(&g_hud_mtx);
+    *out_tel = g_hud_tel;
+    hm2_mutex_unlock(&g_hud_mtx);
+}
+
+static void on_bridge_mem_trim(Hm2MemPressureLevel level, const char *reason) {
+    (void)level; (void)reason;
+    flush_zip_cache();
+}
+
+void hm2_win32_bridge_init(Hm2CpuState *cpu) {
+    g_main_cpu = cpu;
+    cpu->thread_id = 1;
+    hm2_mtk_init();
+    /* Pin Main Game Loop + Render Submission onto MediaTek's Cortex-A76 big cores! */
+    hm2_mtk_pin_big_cores();
+    hm2_mobile_mem_init(1300u); /* 1.3 GB free RAM device target */
+
+    hm2_mutex_init(&g_handle_cs);
+    hm2_mutex_init(&g_cs_table_lock);
+    hm2_mutex_init(&g_ds_cs);
+    hm2_mutex_init(&g_ain_mtx);
+    hm2_mutex_init(&g_hud_mtx);
+    g_ain_mtx_ready = true;
+    g_ain_head = g_ain_tail = 0;
+    memset(&g_hud_tel, 0, sizeof(g_hud_tel));
+    memset((void *)g_cs_va, 0, sizeof(g_cs_va));
+    memset(g_coop_threads, 0, sizeof(g_coop_threads));
+    memset(g_tls_used, 0, sizeof(g_tls_used));
+    memset(g_tls_values, 0, sizeof(g_tls_values));
+    g_coop_exit_va = hm2_rt_register_thunk("KERNEL32.dll!_CoopThreadExit");
+    init_handle_pool();
+    init_ds_pool();
+    memset(g_dik_state, 0, sizeof(g_dik_state));
+    memset(g_mouse_btns, 0, sizeof(g_mouse_btns));
+    g_com_obj_bump = HM2_COM_VTABLE_BASE + 0x10000u;
+
+    g_fb_w = cpu->cfg->width;
+    g_fb_h = cpu->cfg->height;
+    if (!hm2_gl1_init(g_fb_w, g_fb_h)) {
+        fprintf(stderr, "[HM2 ANDROID] Mobile GPU (GLES 3.2 / Vulkan) initialization failed!\n");
+    }
+    hm2_gl1_set_arena_bounds(cpu->mem_base, (size_t)HM2_ARENA_SIZE);
+    hm2_gl1_set_aspect(cpu->cfg->aspect_mode, g_fb_w, g_fb_h);
+    hm2_webaudio_init(cpu->mem_base, cpu->cfg->master_volume, on_webaudio_notify);
+    hm2_mobile_mem_register_trim_cb(on_bridge_mem_trim);
+
+    g_vt_dinput8   = build_com_vtable(cpu, HM2_COM_VTABLE_BASE + 0x0000u, "DI8",      12);
+    g_vt_didevice8 = build_com_vtable(cpu, HM2_COM_VTABLE_BASE + 0x0100u, "DIDev",    32);
+    g_vt_dsound8   = build_com_vtable(cpu, HM2_COM_VTABLE_BASE + 0x0200u, "DS8",      12);
+    g_vt_dsbuf     = build_com_vtable(cpu, HM2_COM_VTABLE_BASE + 0x0300u, "DSB",      24);
+    g_vt_ds3db     = build_com_vtable(cpu, HM2_COM_VTABLE_BASE + 0x0400u, "DS3DB",    21);
+    g_vt_ds3dl     = build_com_vtable(cpu, HM2_COM_VTABLE_BASE + 0x0500u, "DS3DL",    18);
+    g_vt_dsnotify  = build_com_vtable(cpu, HM2_COM_VTABLE_BASE + 0x0600u, "DSNotify",  4);
+}
+
+void hm2_win32_bridge_shutdown(void) {
+#if HM2_HAVE_PTHREADS
+    pthread_mutex_lock(&g_ev_mtx);
+    g_bridge_shutting_down = true;
+    for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+        if (g_coop_threads[i].used && !g_coop_threads[i].finished) {
+            g_coop_threads[i].cpu.halted = true;
+        }
+    }
+    pthread_cond_broadcast(&g_ev_cv);
+    pthread_mutex_unlock(&g_ev_mtx);
+
+    for (int wait_it = 0; wait_it < 40; ++wait_it) {
+        bool any_alive = false;
+        pthread_mutex_lock(&g_ev_mtx);
+        for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+            if (g_coop_threads[i].used && !g_coop_threads[i].finished) {
+                any_alive = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_ev_mtx);
+        if (!any_alive) break;
+        hm2_sleep_ms(5);
+    }
+#endif
+    hm2_webaudio_shutdown();
+    hm2_gl1_shutdown();
+    flush_zip_cache();
+    hm2_mobile_mem_shutdown();
+    g_ain_mtx_ready = false;
+    hm2_mutex_destroy(&g_hud_mtx);
+    hm2_mutex_destroy(&g_ain_mtx);
+    hm2_mutex_destroy(&g_ds_cs);
+    hm2_mutex_destroy(&g_cs_table_lock);
+    hm2_mutex_destroy(&g_handle_cs);
+}
+
+static void hm2_js_update_hud_perf(int fps, int live_mb, int tex_cnt) {
+    Hm2MobileMemStats ms;
+    hm2_mobile_mem_poll_pressure();
+    hm2_mobile_mem_get_stats(&ms);
+    float therm = hm2_mtk_sample_thermal_c();
+    float rscale = hm2_mtk_recommended_render_scale();
+    hm2_mobile_gpu_set_render_scale(rscale);
+
+    hm2_mutex_lock(&g_hud_mtx);
+    g_hud_tel.fps           = fps;
+    g_hud_tel.rss_mb        = (int)(ms.rss_bytes / (1024ULL * 1024ULL));
+    g_hud_tel.avail_mb      = (int)(ms.avail_ram_bytes / (1024ULL * 1024ULL));
+    g_hud_tel.arena_live_mb = live_mb;
+    g_hud_tel.vram_mb       = (int)(hm2_mobile_gpu_get_vram_bytes() / (1024ULL * 1024ULL));
+    g_hud_tel.tex_count     = tex_cnt;
+    g_hud_tel.thermal_c     = therm;
+    g_hud_tel.render_scale  = rscale;
+    g_hud_tel.static_recomp = hm2_rt_is_static_recomp_active();
+    snprintf(g_hud_tel.active_scene, sizeof(g_hud_tel.active_scene), "%s", ms.active_scene);
+    snprintf(g_hud_tel.gpu_api, sizeof(g_hud_tel.gpu_api), "%s",
+             (hm2_mobile_gpu_get_active_api() == HM2_RENDER_VULKAN) ? "Vulkan 1.1" : "GLES 3.2");
+    hm2_crash_log_heartbeat(g_hud_tel.active_scene, g_hud_tel.gpu_api,
+                            g_hud_tel.fps, g_hud_tel.rss_mb, g_hud_tel.avail_mb,
+                            g_hud_tel.cpu_ms, g_hud_tel.gl_ms, g_hud_tel.draws_per_frame);
+    hm2_mutex_unlock(&g_hud_mtx);
+}
+
+static void hm2_js_mark_fs_dirty(void) {
+    /* Native POSIX filesystem is already persistent */
+}
+
+/* Early Memory Leak Detector, Subsystem Micro-Profiler (Phase O1) & Anti-Swapping Watchdog */
+static void hm2_perf_and_leak_watchdog(double now_ms) {
+    static double   s_last_hud_ms  = 0.0;
+    static double   s_last_chk_ms  = 0.0;
+    static uint64_t s_last_frames  = 0;
+    static uint64_t s_chk_frames   = 0;
+    static double   s_prev_frame_ms = 0.0;
+    static uint32_t s_stutter_cnt  = 0;
+
+    if (s_prev_frame_ms > 0.0 && (now_ms - s_prev_frame_ms) > 50.0) {
+        s_stutter_cnt++;
+    }
+    s_prev_frame_ms = now_ms;
+
+    /* Sample GL draw timing on 1 out of every 8 frames (virtually zero overhead) */
+    hm2_gl1_set_prof_timing((g_frames_swapped & 7ULL) == 0ULL);
+
+    if (s_last_hud_ms == 0.0) {
+        s_last_hud_ms = now_ms;
+        s_last_chk_ms = now_ms;
+        s_last_frames = g_frames_swapped;
+        s_chk_frames  = g_frames_swapped;
+        return;
+    }
+
+    double dt_hud = now_ms - s_last_hud_ms;
+    if (dt_hud >= 1000.0) {
+        uint64_t df = g_frames_swapped - s_last_frames;
+        int fps = (int)((double)df * 1000.0 / dt_hud + 0.5);
+        uint32_t bump_b = 0, live_b = 0;
+        hm2_rt_arena_get_stats(&bump_b, &live_b);
+        int live_mb = (int)(live_b / (1024u * 1024u));
+        uint32_t tex_cnt = hm2_gl1_get_live_texture_count();
+        hm2_js_update_hud_perf(fps, live_mb, (int)tex_cnt);
+        s_last_hud_ms = now_ms;
+        s_last_frames = g_frames_swapped;
+
+        double dt_chk = now_ms - s_last_chk_ms;
+        if (dt_chk >= 5000.0) {
+            uint64_t f5 = g_frames_swapped - s_chk_frames;
+            if (f5 == 0) f5 = 1;
+            uint64_t tot_draws = 0, tot_verts = 0;
+            double sampled_gl_ms = 0.0;
+            hm2_gl1_consume_prof_stats(&tot_draws, &tot_verts, &sampled_gl_ms);
+
+            double avg_frame_ms = dt_chk / (double)f5;
+            double avg_gl_ms    = (sampled_gl_ms * 8.0) / (double)f5;
+            double avg_aud_ms   = g_prof_audio_ms / (double)f5;
+            double avg_coop_ms  = g_prof_coop_ms  / (double)f5;
+            double avg_yld_ms   = g_prof_yield_ms / (double)f5;
+            double avg_x86_ms   = avg_frame_ms - avg_gl_ms - avg_aud_ms - avg_coop_ms - avg_yld_ms;
+            if (avg_x86_ms < 0.0) avg_x86_ms = 0.0;
+            int active_hdls = (MAX_HANDLES - 4) - g_hdl_free_top;
+            int active_ds   = (MAX_DS_BUFS - 1) - g_ds_free_top;
+            int avg_fps     = (int)((double)f5 * 1000.0 / dt_chk + 0.5);
+
+            hm2_mutex_lock(&g_hud_mtx);
+            g_hud_tel.cpu_ms          = (float)avg_x86_ms;
+            g_hud_tel.gl_ms           = (float)avg_gl_ms;
+            g_hud_tel.draws_per_frame = (int)(tot_draws / f5);
+            g_hud_tel.static_recomp   = hm2_rt_is_static_recomp_active();
+            hm2_mutex_unlock(&g_hud_mtx);
+
+            int bump_mb = (int)(bump_b / (1024u * 1024u));
+            printf("[HM2 PROF] %d FPS (%.1fms/f) | x86=%.1fms gl=%.1fms audio=%.1fms coop=%.1fms yield=%.1fms | draws=%u verts=%u | heap=%d/%dMB tex=%u ds=%d hdls=%d stut=%u\n",
+                   avg_fps, avg_frame_ms, avg_x86_ms, avg_gl_ms, avg_aud_ms, avg_coop_ms, avg_yld_ms,
+                   (unsigned)(tot_draws / f5), (unsigned)(tot_verts / f5),
+                   live_mb, bump_mb, tex_cnt, active_ds, active_hdls, s_stutter_cnt);
+            fflush(stdout);
+
+            /* Anti-swapping & early leak pressure relief: flush idle patched ZIP cache if live heap > 256 MB */
+            if (live_mb > 256) {
+                flush_zip_cache();
+            }
+            if (live_mb > 384 || active_hdls > 1024 || active_ds > 512) {
+                printf("[HM2 MEM WATCH] Early pressure alert: heap=%d/%dMB (limit=%uMB) handles=%d ds_slots=%d gl_tex=%u\n",
+                       live_mb, bump_mb, (unsigned)((HM2_HEAP32_LIMIT - HM2_HEAP32_BASE) / (1024u * 1024u)),
+                       active_hdls, active_ds, tex_cnt);
+                fflush(stdout);
+            }
+            g_prof_audio_ms = 0.0;
+            g_prof_coop_ms  = 0.0;
+            g_prof_yield_ms = 0.0;
+            s_stutter_cnt   = 0;
+            s_last_chk_ms   = now_ms;
+            s_chk_frames    = g_frames_swapped;
+        }
+    }
+}
+
+static __attribute__((noinline)) void handle_swap_buffers(Hm2CpuState *c) {
+    hm2_gl1_commit_frame();
+    g_frames_swapped++;
+    hm2_gl1_clear_front_dirty();
+    pump_js_input();
+    if (c->step_budget > 0 && (g_frames_swapped == 15 || g_frames_swapped == 45 || g_frames_swapped == 85 || g_frames_swapped == 205)) {
+        push_dik_event(0x01, true);
+        push_dik_event(0x39, true);
+    } else if (c->step_budget > 0 && (g_frames_swapped == 18 || g_frames_swapped == 48 || g_frames_swapped == 88 || g_frames_swapped == 208)) {
+        push_dik_event(0x01, false);
+        push_dik_event(0x39, false);
+    }
+    double ta0 = emscripten_get_now();
+    hm2_webaudio_pump();
+    g_prof_audio_ms += (emscripten_get_now() - ta0);
+    step_coop_threads();
+
+    if (g_postload_warmup < 5) {
+        g_postload_warmup++;
+    } else if (g_postload_t0_ns == 0) {
+        g_postload_t0_ns = hm2_qpc_now();
+        g_postload_t1_ns = g_postload_t0_ns;
+    } else {
+        g_postload_t1_ns = hm2_qpc_now();
+        g_postload_frames++;
+    }
+
+    double now_ms = emscripten_get_now();
+    g_last_swap_ms = now_ms;
+    hm2_perf_and_leak_watchdog(now_ms);
+
+    /* High-precision frame pacing (prevents >60 FPS Glacier 1 physics/AI speed bugs) */
+    if (c == g_main_cpu && c->step_budget == 0 && c->cfg && c->cfg->fps_limit > 0) {
+        static uint64_t s_last_pace_ns = 0;
+        uint64_t target_ns = 1000000000ULL / (uint64_t)c->cfg->fps_limit;
+        uint64_t now_ns = hm2_qpc_now();
+        if (s_last_pace_ns == 0) {
+            s_last_pace_ns = now_ns;
+        } else {
+            uint64_t elapsed = (now_ns > s_last_pace_ns) ? (now_ns - s_last_pace_ns) : 0ULL;
+            if (elapsed < target_ns) {
+                uint64_t rem = target_ns - elapsed;
+                if (rem > 1500000ULL) {
+                    struct timespec ts;
+                    uint64_t sleep_ns = rem - 600000ULL;
+                    ts.tv_sec  = (time_t)(sleep_ns / 1000000000ULL);
+                    ts.tv_nsec = (long)(sleep_ns % 1000000000ULL);
+                    nanosleep(&ts, NULL);
+                }
+                do {
+                    now_ns = hm2_qpc_now();
+                    elapsed = (now_ns > s_last_pace_ns) ? (now_ns - s_last_pace_ns) : 0ULL;
+                } while (elapsed < target_ns);
+            }
+            s_last_pace_ns = now_ns;
+        }
+    }
+}
+
+/* ============================================================================
+ * O(1) Thunk Jump-Table Dispatch
+ * ============================================================================ */
+typedef enum Hm2ThunkOp {
+    TK_FALLBACK = 0,
+    TK_COM,
+    TK_GL_BEGIN, TK_GL_END, TK_GL_VERTEX3F, TK_GL_VERTEX2F, TK_GL_VERTEX3FV,
+    TK_GL_TEXCOORD2F, TK_GL_COLOR4F, TK_GL_COLOR4UB,
+    TK_GL_BIND_TEXTURE, TK_GL_TEX_PARAM_I, TK_GL_TEX_ENV_I, TK_GL_TEX_ENV_F, TK_GL_TEX_GEN_F,
+    TK_GL_ENABLE, TK_GL_DISABLE, TK_GL_BLEND_FUNC, TK_GL_ALPHA_FUNC,
+    TK_GL_DEPTH_FUNC, TK_GL_DEPTH_MASK, TK_GL_CULL_FACE, TK_GL_SHADE_MODEL,
+    TK_GL_POLYGON_MODE, TK_GL_COLOR_MATERIAL, TK_GL_CLEAR_COLOR, TK_GL_CLEAR,
+    TK_GL_VIEWPORT, TK_GL_SCISSOR, TK_GL_MATRIX_MODE, TK_GL_LOAD_IDENTITY, TK_GL_LOAD_MATRIXF,
+    TK_GL_ENABLE_CLIENT_STATE, TK_GL_DISABLE_CLIENT_STATE,
+    TK_GL_VERTEX_POINTER, TK_GL_NORMAL_POINTER, TK_GL_COLOR_POINTER, TK_GL_TEXCOORD_POINTER,
+    TK_GL_DRAW_ELEMENTS, TK_GL_FOGI, TK_GL_FOGF, TK_GL_FOGFV,
+    TK_GL_LIGHTF, TK_GL_LIGHTFV, TK_GL_LIGHTMODELFV, TK_GL_MATERIALFV,
+    TK_GL_DRAW_PIXELS, TK_GL_DRAW_BUFFER, TK_GL_READ_BUFFER, TK_GL_PIXEL_STORE_I,
+    TK_GL_FLUSH, TK_GL_FINISH, TK_GL_BLEND_EQUATION, TK_GL_COMPRESSED_TEX2D,
+    TK_SWAP_BUFFERS,
+    TK_ENTER_CS, TK_LEAVE_CS,
+    TK_GET_TICK_COUNT, TK_QPC, TK_SLEEP,
+    TK_HEAP_ALLOC, TK_HEAP_FREE, TK_HEAP_REALLOC, TK_HEAP_SIZE,
+    TK_READ_FILE, TK_SET_FILE_POINTER, TK_GET_LAST_ERROR,
+    TK_PEEK_MESSAGE_A, TK_GET_CURSOR_POS, TK_GET_ASYNC_KEY_STATE, TK_WAIT_SINGLE_OBJ
+} Hm2ThunkOp;
+
+int hm2_win32_resolve_thunk_op(const char *thunk_name) {
+    if (!thunk_name) return TK_FALLBACK;
+    if (strncmp(thunk_name, "COM!", 4) == 0) return TK_COM;
+    const char *bang = strchr(thunk_name, '!');
+    const char *fn = bang ? (bang + 1) : thunk_name;
+
+    if (hm2_strnicmp(thunk_name, "OPENGL32", 8) == 0) {
+        if (strcmp(fn, "glBindTexture") == 0)        return TK_GL_BIND_TEXTURE;
+        if (strcmp(fn, "glDrawElements") == 0)       return TK_GL_DRAW_ELEMENTS;
+        if (strcmp(fn, "glVertexPointer") == 0)      return TK_GL_VERTEX_POINTER;
+        if (strcmp(fn, "glTexCoordPointer") == 0)    return TK_GL_TEXCOORD_POINTER;
+        if (strcmp(fn, "glNormalPointer") == 0)      return TK_GL_NORMAL_POINTER;
+        if (strcmp(fn, "glColorPointer") == 0)       return TK_GL_COLOR_POINTER;
+        if (strcmp(fn, "glEnable") == 0)             return TK_GL_ENABLE;
+        if (strcmp(fn, "glDisable") == 0)            return TK_GL_DISABLE;
+        if (strcmp(fn, "glEnableClientState") == 0)  return TK_GL_ENABLE_CLIENT_STATE;
+        if (strcmp(fn, "glDisableClientState") == 0) return TK_GL_DISABLE_CLIENT_STATE;
+        if (strcmp(fn, "glLoadMatrixf") == 0)        return TK_GL_LOAD_MATRIXF;
+        if (strcmp(fn, "glMatrixMode") == 0)         return TK_GL_MATRIX_MODE;
+        if (strcmp(fn, "glLoadIdentity") == 0)       return TK_GL_LOAD_IDENTITY;
+        if (strcmp(fn, "glBegin") == 0)              return TK_GL_BEGIN;
+        if (strcmp(fn, "glEnd") == 0)                return TK_GL_END;
+        if (strcmp(fn, "glVertex3f") == 0)           return TK_GL_VERTEX3F;
+        if (strcmp(fn, "glVertex2f") == 0)           return TK_GL_VERTEX2F;
+        if (strcmp(fn, "glVertex3fv") == 0)          return TK_GL_VERTEX3FV;
+        if (strcmp(fn, "glTexCoord2f") == 0)         return TK_GL_TEXCOORD2F;
+        if (strcmp(fn, "glColor4f") == 0)            return TK_GL_COLOR4F;
+        if (strcmp(fn, "glColor4ub") == 0)           return TK_GL_COLOR4UB;
+        if (strcmp(fn, "glBlendFunc") == 0)          return TK_GL_BLEND_FUNC;
+        if (strcmp(fn, "glAlphaFunc") == 0)          return TK_GL_ALPHA_FUNC;
+        if (strcmp(fn, "glDepthFunc") == 0)          return TK_GL_DEPTH_FUNC;
+        if (strcmp(fn, "glDepthMask") == 0)          return TK_GL_DEPTH_MASK;
+        if (strcmp(fn, "glCullFace") == 0)           return TK_GL_CULL_FACE;
+        if (strcmp(fn, "glShadeModel") == 0)         return TK_GL_SHADE_MODEL;
+        if (strcmp(fn, "glPolygonMode") == 0)        return TK_GL_POLYGON_MODE;
+        if (strcmp(fn, "glColorMaterial") == 0)      return TK_GL_COLOR_MATERIAL;
+        if (strcmp(fn, "glTexParameteri") == 0)      return TK_GL_TEX_PARAM_I;
+        if (strcmp(fn, "glTexEnvi") == 0)            return TK_GL_TEX_ENV_I;
+        if (strcmp(fn, "glTexEnvf") == 0)            return TK_GL_TEX_ENV_F;
+        if (strcmp(fn, "glTexGenf") == 0)            return TK_GL_TEX_GEN_F;
+        if (strcmp(fn, "glClearColor") == 0)         return TK_GL_CLEAR_COLOR;
+        if (strcmp(fn, "glClear") == 0)              return TK_GL_CLEAR;
+        if (strcmp(fn, "glViewport") == 0)           return TK_GL_VIEWPORT;
+        if (strcmp(fn, "glScissor") == 0)            return TK_GL_SCISSOR;
+        if (strcmp(fn, "glFogi") == 0)               return TK_GL_FOGI;
+        if (strcmp(fn, "glFogf") == 0)               return TK_GL_FOGF;
+        if (strcmp(fn, "glFogfv") == 0)              return TK_GL_FOGFV;
+        if (strcmp(fn, "glLightf") == 0)             return TK_GL_LIGHTF;
+        if (strcmp(fn, "glLightfv") == 0)            return TK_GL_LIGHTFV;
+        if (strcmp(fn, "glLightModelfv") == 0)       return TK_GL_LIGHTMODELFV;
+        if (strcmp(fn, "glMaterialfv") == 0)         return TK_GL_MATERIALFV;
+        if (strcmp(fn, "glDrawPixels") == 0)         return TK_GL_DRAW_PIXELS;
+        if (strcmp(fn, "glDrawBuffer") == 0)         return TK_GL_DRAW_BUFFER;
+        if (strcmp(fn, "glReadBuffer") == 0)         return TK_GL_READ_BUFFER;
+        if (strcmp(fn, "glPixelStorei") == 0)        return TK_GL_PIXEL_STORE_I;
+        if (strcmp(fn, "glFlush") == 0)              return TK_GL_FLUSH;
+        if (strcmp(fn, "glFinish") == 0)             return TK_GL_FINISH;
+        if (strcmp(fn, "glBlendEquationEXT") == 0)   return TK_GL_BLEND_EQUATION;
+        if (strcmp(fn, "glCompressedTexImage2DARB") == 0) return TK_GL_COMPRESSED_TEX2D;
+        return TK_FALLBACK;
+    }
+    if (hm2_strnicmp(thunk_name, "GDI32", 5) == 0 && strcmp(fn, "SwapBuffers") == 0) return TK_SWAP_BUFFERS;
+    if (hm2_strnicmp(thunk_name, "USER32", 6) == 0) {
+        if (strcmp(fn, "PeekMessageA") == 0)     return TK_PEEK_MESSAGE_A;
+        if (strcmp(fn, "GetCursorPos") == 0)     return TK_GET_CURSOR_POS;
+        if (strcmp(fn, "GetAsyncKeyState") == 0) return TK_GET_ASYNC_KEY_STATE;
+        return TK_FALLBACK;
+    }
+    if (strcmp(fn, "EnterCriticalSection") == 0) return TK_ENTER_CS;
+    if (strcmp(fn, "LeaveCriticalSection") == 0) return TK_LEAVE_CS;
+    if (strcmp(fn, "GetTickCount") == 0 || strcmp(fn, "timeGetTime") == 0) return TK_GET_TICK_COUNT;
+    if (strcmp(fn, "QueryPerformanceCounter") == 0) return TK_QPC;
+    if (strcmp(fn, "HeapAlloc") == 0)            return TK_HEAP_ALLOC;
+    if (strcmp(fn, "HeapFree") == 0)             return TK_HEAP_FREE;
+    if (strcmp(fn, "HeapReAlloc") == 0)          return TK_HEAP_REALLOC;
+    if (strcmp(fn, "HeapSize") == 0)             return TK_HEAP_SIZE;
+    if (strcmp(fn, "ReadFile") == 0)             return TK_READ_FILE;
+    if (strcmp(fn, "SetFilePointer") == 0)       return TK_SET_FILE_POINTER;
+    if (strcmp(fn, "Sleep") == 0)                return TK_SLEEP;
+    if (strcmp(fn, "GetLastError") == 0)         return TK_GET_LAST_ERROR;
+    if (strcmp(fn, "WaitForSingleObject") == 0)  return TK_WAIT_SINGLE_OBJ;
+    return TK_FALLBACK;
+}
+
+static void execute_thunk_cold(Hm2CpuState *c, const char *thunk_name);
+
+void hm2_win32_execute_thunk_op(Hm2CpuState *c, int thunk_op, const char *thunk_name) {
+    switch ((Hm2ThunkOp)thunk_op) {
+        case TK_COM:                   handle_com_thunk(c, thunk_name + 4); return;
+        case TK_GL_BIND_TEXTURE:       hm2_gl1_bind_texture(arg32(c,0), arg32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_DRAW_ELEMENTS: {
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; printf("[HM2 GL] First glDrawElements (count=%d)!\n", (int)arg32(c,1)); fflush(stdout); }
+            uint32_t idx_va = arg32(c, 3);
+            if (idx_va != 0 && idx_va < HM2_ARENA_SIZE) {
+                hm2_gl1_draw_elements(arg32(c,0), (int32_t)arg32(c,1), arg32(c,2), c->mem_base + idx_va);
+            }
+            stdcall_ret(c, 4, 0); return;
+        }
+        case TK_GL_VERTEX_POINTER:     { uint32_t va = arg32(c,3); hm2_gl1_vertex_pointer((int32_t)arg32(c,0), arg32(c,1), (int32_t)arg32(c,2), (va && va < HM2_ARENA_SIZE) ? (c->mem_base + va) : NULL); stdcall_ret(c, 4, 0); return; }
+        case TK_GL_TEXCOORD_POINTER:   { uint32_t va = arg32(c,3); hm2_gl1_tex_coord_pointer((int32_t)arg32(c,0), arg32(c,1), (int32_t)arg32(c,2), (va && va < HM2_ARENA_SIZE) ? (c->mem_base + va) : NULL); stdcall_ret(c, 4, 0); return; }
+        case TK_GL_NORMAL_POINTER:     { uint32_t va = arg32(c,2); hm2_gl1_normal_pointer(arg32(c,0), (int32_t)arg32(c,1), (va && va < HM2_ARENA_SIZE) ? (c->mem_base + va) : NULL); stdcall_ret(c, 3, 0); return; }
+        case TK_GL_COLOR_POINTER:      { uint32_t va = arg32(c,3); hm2_gl1_color_pointer((int32_t)arg32(c,0), arg32(c,1), (int32_t)arg32(c,2), (va && va < HM2_ARENA_SIZE) ? (c->mem_base + va) : NULL); stdcall_ret(c, 4, 0); return; }
+        case TK_GL_ENABLE:             hm2_gl1_enable(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_DISABLE:            hm2_gl1_disable(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_ENABLE_CLIENT_STATE:  hm2_gl1_enable_client_state(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_DISABLE_CLIENT_STATE: hm2_gl1_disable_client_state(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_BEGIN:              hm2_gl1_begin(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_END:                hm2_gl1_end(); stdcall_ret(c, 0, 0); return;
+        case TK_GL_VERTEX3F:           hm2_gl1_vertex3f(argf32(c,0), argf32(c,1), argf32(c,2)); stdcall_ret(c, 3, 0); return;
+        case TK_GL_VERTEX2F:           hm2_gl1_vertex2f(argf32(c,0), argf32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_VERTEX3FV:          { uint32_t va = arg32(c,0); if (va && va <= (uint32_t)(HM2_ARENA_SIZE - 12u)) hm2_gl1_vertex3fv((const float *)(c->mem_base + va)); stdcall_ret(c, 1, 0); return; }
+        case TK_GL_TEXCOORD2F:         hm2_gl1_tex_coord2f(argf32(c,0), argf32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_COLOR4F:            hm2_gl1_color4f(argf32(c,0), argf32(c,1), argf32(c,2), argf32(c,3)); stdcall_ret(c, 4, 0); return;
+        case TK_GL_COLOR4UB:           hm2_gl1_color4ub((uint8_t)arg32(c,0), (uint8_t)arg32(c,1), (uint8_t)arg32(c,2), (uint8_t)arg32(c,3)); stdcall_ret(c, 4, 0); return;
+        case TK_GL_BLEND_FUNC:         hm2_gl1_blend_func(arg32(c,0), arg32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_ALPHA_FUNC:         hm2_gl1_alpha_func(arg32(c,0), argf32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_DEPTH_FUNC:         hm2_gl1_depth_func(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_DEPTH_MASK:         hm2_gl1_depth_mask((uint8_t)arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_CULL_FACE:          hm2_gl1_cull_face(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_SHADE_MODEL:        hm2_gl1_shade_model(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_BLEND_EQUATION:     hm2_gl1_blend_equation(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_COMPRESSED_TEX2D: {
+            uint32_t pix = arg32(c, 7);
+            hm2_gl1_compressed_tex_image_2d(arg32(c,0), (int32_t)arg32(c,1), arg32(c,2), (int32_t)arg32(c,3),
+                                            (int32_t)arg32(c,4), (int32_t)arg32(c,5), (int32_t)arg32(c,6),
+                                            pix ? (const void *)(c->mem_base + pix) : NULL);
+            stdcall_ret(c, 8, 0); return;
+        }
+        case TK_GL_POLYGON_MODE:       hm2_gl1_polygon_mode(arg32(c,0), arg32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_COLOR_MATERIAL:     hm2_gl1_color_material(arg32(c,0), arg32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_TEX_PARAM_I:        hm2_gl1_tex_parameter_i(arg32(c,0), arg32(c,1), (int32_t)arg32(c,2)); stdcall_ret(c, 3, 0); return;
+        case TK_GL_TEX_ENV_I:          hm2_gl1_tex_env_i(arg32(c,0), arg32(c,1), (int32_t)arg32(c,2)); stdcall_ret(c, 3, 0); return;
+        case TK_GL_TEX_ENV_F:          hm2_gl1_tex_env_f(arg32(c,0), arg32(c,1), argf32(c,2)); stdcall_ret(c, 3, 0); return;
+        case TK_GL_TEX_GEN_F:          hm2_gl1_tex_gen_f(arg32(c,0), arg32(c,1), argf32(c,2)); stdcall_ret(c, 3, 0); return;
+        case TK_GL_CLEAR_COLOR:        hm2_gl1_clear_color(argf32(c,0), argf32(c,1), argf32(c,2), argf32(c,3)); stdcall_ret(c, 4, 0); return;
+        case TK_GL_CLEAR:              hm2_gl1_clear(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_VIEWPORT:           hm2_gl1_viewport((int32_t)arg32(c,0), (int32_t)arg32(c,1), (int32_t)arg32(c,2), (int32_t)arg32(c,3)); stdcall_ret(c, 4, 0); return;
+        case TK_GL_SCISSOR:            hm2_gl1_scissor((int32_t)arg32(c,0), (int32_t)arg32(c,1), (int32_t)arg32(c,2), (int32_t)arg32(c,3)); stdcall_ret(c, 4, 0); return;
+        case TK_GL_MATRIX_MODE:        hm2_gl1_matrix_mode(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_LOAD_IDENTITY:      hm2_gl1_load_identity(); stdcall_ret(c, 0, 0); return;
+        case TK_GL_LOAD_MATRIXF:       { uint32_t va = arg32(c,0); if (va && va <= (uint32_t)(HM2_ARENA_SIZE - 64u)) hm2_gl1_load_matrixf((const float *)(c->mem_base + va)); stdcall_ret(c, 1, 0); return; }
+        case TK_GL_FOGI:               hm2_gl1_fogi(arg32(c,0), (int32_t)arg32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_FOGF:               hm2_gl1_fogf(arg32(c,0), argf32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_FOGFV:              { uint32_t va = arg32(c,1); if (va && va <= (uint32_t)(HM2_ARENA_SIZE - 16u)) hm2_gl1_fogfv(arg32(c,0), (const float *)(c->mem_base + va)); stdcall_ret(c, 2, 0); return; }
+        case TK_GL_LIGHTF:             hm2_gl1_lightf(arg32(c,0), arg32(c,1), argf32(c,2)); stdcall_ret(c, 3, 0); return;
+        case TK_GL_LIGHTFV:            { uint32_t va = arg32(c,2); if (va && va <= (uint32_t)(HM2_ARENA_SIZE - 16u)) hm2_gl1_lightfv(arg32(c,0), arg32(c,1), (const float *)(c->mem_base + va)); stdcall_ret(c, 3, 0); return; }
+        case TK_GL_LIGHTMODELFV:       { uint32_t va = arg32(c,1); if (va && va <= (uint32_t)(HM2_ARENA_SIZE - 16u)) hm2_gl1_light_modelfv(arg32(c,0), (const float *)(c->mem_base + va)); stdcall_ret(c, 2, 0); return; }
+        case TK_GL_MATERIALFV:         { uint32_t va = arg32(c,2); if (va && va <= (uint32_t)(HM2_ARENA_SIZE - 16u)) hm2_gl1_materialfv(arg32(c,0), arg32(c,1), (const float *)(c->mem_base + va)); stdcall_ret(c, 3, 0); return; }
+        case TK_GL_DRAW_PIXELS: {
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; printf("[HM2 GL] First glDrawPixels (%dx%d)!\n", (int)arg32(c,0), (int)arg32(c,1)); fflush(stdout); }
+            hm2_gl1_draw_pixels((int32_t)arg32(c,0), (int32_t)arg32(c,1), arg32(c,2), arg32(c,3), c->mem_base + arg32(c,4));
+            if (hm2_gl1_is_front_dirty()) {
+                hm2_gl1_flush();
+                hm2_gl1_clear_front_dirty();
+            }
+            stdcall_ret(c, 5, 0); return;
+        }
+        case TK_GL_DRAW_BUFFER:        hm2_gl1_draw_buffer(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_READ_BUFFER:        hm2_gl1_read_buffer(arg32(c,0)); stdcall_ret(c, 1, 0); return;
+        case TK_GL_PIXEL_STORE_I:      hm2_gl1_pixel_store_i(arg32(c,0), (int32_t)arg32(c,1)); stdcall_ret(c, 2, 0); return;
+        case TK_GL_FLUSH:              hm2_gl1_flush();
+    hm2_webaudio_pump();
+    step_coop_threads(); stdcall_ret(c, 0, 0); return;
+        case TK_GL_FINISH:             hm2_gl1_finish(); stdcall_ret(c, 0, 0); return;
+        case TK_SWAP_BUFFERS:          handle_swap_buffers(c); stdcall_ret(c, 1, 1u); return;
+        case TK_ENTER_CS:              hm2_mutex_lock(get_or_init_cs(arg32(c,0))); stdcall_ret(c, 1, 0); return;
+        case TK_LEAVE_CS:              hm2_mutex_unlock(get_or_init_cs(arg32(c,0))); stdcall_ret(c, 1, 0); return;
+        case TK_GET_TICK_COUNT:        stdcall_ret(c, 0, (uint32_t)hm2_time_ms()); return;
+        case TK_QPC:                   if (arg32(c,0)) hm2_w64(c, arg32(c,0), hm2_qpc_now() / 100ULL); stdcall_ret(c, 1, 1); return;
+        case TK_SLEEP: {
+            uint32_t ms = arg32(c, 0);
+#if HM2_HAVE_PTHREADS
+            if (c == g_main_cpu) hm2_webaudio_pump();
+            if (ms > 0) hm2_sleep_ms(ms > 50u ? 50u : ms);
+            stdcall_ret(c, 1, 0); return;
+#else
+            if (c != g_main_cpu) {
+                CoopThread *t = find_coop_by_cpu(c);
+                if (t && ms > 0) {
+                    t->wait_until_ms = emscripten_get_now() + (double)(ms > 50u ? 50u : ms);
+                }
+                stdcall_ret(c, 1, 0);
+                c->halted = true;
+                return;
+            }
+            hm2_webaudio_pump();
+            step_coop_threads();
+            stdcall_ret(c, 1, 0); return;
+#endif
+        }
+        case TK_HEAP_ALLOC:            stdcall_ret(c, 3, hm2_rt_arena_alloc(c, arg32(c,2))); return;
+        case TK_HEAP_FREE:             hm2_rt_arena_free(arg32(c,2)); stdcall_ret(c, 3, 1); return;
+        case TK_HEAP_REALLOC:          stdcall_ret(c, 4, hm2_rt_arena_realloc(c, arg32(c,2), arg32(c,3))); return;
+        case TK_HEAP_SIZE:             stdcall_ret(c, 3, hm2_rt_arena_msize(c, arg32(c,2))); return;
+        case TK_READ_FILE: {
+            int hi = lookup_handle_idx(arg32(c,0));
+            uint32_t buf = arg32(c,1), to_read = arg32(c,2), pread = arg32(c,3);
+            if (hi < 0) { stdcall_ret(c, 5, 0); return; }
+            if (is_mem_hdl(g_hdl_kind[hi])) {
+                size_t avail = (g_hdl_mem[hi].pos < g_hdl_mem[hi].size) ? (g_hdl_mem[hi].size - g_hdl_mem[hi].pos) : 0;
+                size_t n = (to_read < avail) ? to_read : avail;
+                if (n && buf) memcpy(c->mem_base + buf, g_hdl_mem[hi].data + g_hdl_mem[hi].pos, n);
+                g_hdl_mem[hi].pos += n;
+                if (pread) hm2_w32(c, pread, (uint32_t)n);
+                stdcall_ret(c, 5, 1); return;
+            }
+            ssize_t rd = (g_hdl_kind[hi] == HK_POSIX_FD) ? read(g_hdl_fd[hi], buf ? (c->mem_base + buf) : NULL, to_read) : -1;
+            if (pread) hm2_w32(c, pread, (rd >= 0) ? (uint32_t)rd : 0u);
+            stdcall_ret(c, 5, (rd >= 0) ? 1u : 0u); return;
+        }
+        case TK_SET_FILE_POINTER: {
+            int hi = lookup_handle_idx(arg32(c,0));
+            int32_t dist = (int32_t)arg32(c,1);
+            uint32_t phigh = arg32(c,2), method = arg32(c,3);
+            if (hi < 0) { stdcall_ret(c, 4, 0xFFFFFFFFu); return; }
+            if (is_mem_hdl(g_hdl_kind[hi])) {
+                int64_t base = (method == 1) ? (int64_t)g_hdl_mem[hi].pos : ((method == 2) ? (int64_t)g_hdl_mem[hi].size : 0);
+                int64_t np = base + dist;
+                if (np < 0) np = 0;
+                g_hdl_mem[hi].pos = (size_t)np;
+                if (phigh) hm2_w32(c, phigh, 0);
+                stdcall_ret(c, 4, (uint32_t)g_hdl_mem[hi].pos); return;
+            }
+            int whence = (method == 1) ? SEEK_CUR : ((method == 2) ? SEEK_END : SEEK_SET);
+            off_t off = lseek(g_hdl_fd[hi], (off_t)dist, whence);
+            if (phigh) hm2_w32(c, phigh, 0);
+            stdcall_ret(c, 4, (off >= 0) ? (uint32_t)off : 0xFFFFFFFFu); return;
+        }
+        case TK_GET_LAST_ERROR:        stdcall_ret(c, 0, g_last_error); return;
+        case TK_PEEK_MESSAGE_A: {
+            if (c == g_main_cpu) {
+                hm2_webaudio_pump();
+                step_coop_threads();
+            }
+            stdcall_ret(c, 5, 0u); return;
+        }
+        case TK_GET_CURSOR_POS: {
+            pump_js_input();
+            uint32_t p32 = arg32(c, 0);
+            if (p32) { hm2_w32(c, p32, (uint32_t)g_mouse_x); hm2_w32(c, p32 + 4, (uint32_t)g_mouse_y); }
+            stdcall_ret(c, 1, 1); return;
+        }
+        case TK_GET_ASYNC_KEY_STATE: {
+            pump_js_input();
+            uint32_t vk = arg32(c, 0);
+            uint32_t res = 0u;
+            if (vk == 0x01u /* VK_LBUTTON */)      res = (g_mouse_btns[0] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x02u /* VK_RBUTTON */) res = (g_mouse_btns[1] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x04u /* VK_MBUTTON */) res = (g_mouse_btns[2] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x1Bu /* VK_ESCAPE */)  res = (g_dik_state[0x01] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x0Du /* VK_RETURN */)  res = (g_dik_state[0x1C] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x20u /* VK_SPACE */)   res = (g_dik_state[0x39] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x10u /* VK_SHIFT */)   res = (g_dik_state[0x2A] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x26u /* VK_UP */)      res = (g_dik_state[0xC8] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x28u /* VK_DOWN */)    res = (g_dik_state[0xD0] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x25u /* VK_LEFT */)    res = (g_dik_state[0xCB] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 0x27u /* VK_RIGHT */)   res = (g_dik_state[0xCD] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 'W')                    res = (g_dik_state[0x11] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 'A')                    res = (g_dik_state[0x1E] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 'S')                    res = (g_dik_state[0x1F] & 0x80u) ? 0x8000u : 0u;
+            else if (vk == 'D')                    res = (g_dik_state[0x20] & 0x80u) ? 0x8000u : 0u;
+            stdcall_ret(c, 1, res); return;
+        }
+        case TK_WAIT_SINGLE_OBJ: {
+            uint32_t h = arg32(c, 0), ms = arg32(c, 1);
+            if (c == g_main_cpu) hm2_webaudio_pump();
+#if HM2_HAVE_PTHREADS
+            uint32_t res = 0x102u; /* WAIT_TIMEOUT */
+            pthread_mutex_lock(&g_ev_mtx);
+            int hi = lookup_handle_idx(h);
+            if (hi < 0 || g_hdl_kind[hi] != HK_EVENT) {
+                static int s_inv_wait_logs = 0;
+                if (s_inv_wait_logs < 5) {
+                    s_inv_wait_logs++;
+                    fprintf(stderr, "[HM2 WAIT INVALID] h=0x%08X eip=0x%08X\n", h, c->eip);
+                }
+                res = 0xFFFFFFFFu; /* WAIT_FAILED */
+            } else {
+                struct timespec deadline;
+                bool infinite = (ms == 0xFFFFFFFFu);
+                if (!infinite && ms > 0) {
+                    clock_gettime(CLOCK_REALTIME, &deadline);
+                    deadline.tv_sec  += (time_t)(ms / 1000u);
+                    deadline.tv_nsec += (long)((ms % 1000u) * 1000000u);
+                    if (deadline.tv_nsec >= 1000000000L) {
+                        deadline.tv_sec  += 1;
+                        deadline.tv_nsec -= 1000000000L;
+                    }
+                }
+                for (;;) {
+                    if (g_hdl_event_sig[hi]) {
+                        res = 0u;
+                        if (!g_hdl_event_manual[hi]) g_hdl_event_sig[hi] = false;
+                        break;
+                    }
+                    if (ms == 0 || g_bridge_shutting_down) {
+                        res = 0x102u;
+                        break;
+                    }
+                    if (infinite) {
+                        static uint32_t s_wait_iters = 0;
+                        struct timespec step_ts;
+                        clock_gettime(CLOCK_REALTIME, &step_ts);
+                        step_ts.tv_nsec += 50000000L; /* 50ms check */
+                        if (step_ts.tv_nsec >= 1000000000L) {
+                            step_ts.tv_sec  += 1;
+                            step_ts.tv_nsec -= 1000000000L;
+                        }
+                        pthread_cond_timedwait(&g_ev_cv, &g_ev_mtx, &step_ts);
+                        if (c == g_main_cpu) {
+                            if (++s_wait_iters == 60u) {
+                                fprintf(stderr, "[HM2 MAIN WAIT] stuck >3s waiting on handle=0x%08X\n", h);
+                                fflush(stderr);
+                            }
+                            pthread_mutex_unlock(&g_ev_mtx);
+                            hm2_webaudio_pump();
+                            pthread_mutex_lock(&g_ev_mtx);
+                        }
+                    } else {
+                        int rc = pthread_cond_timedwait(&g_ev_cv, &g_ev_mtx, &deadline);
+                        if (rc == ETIMEDOUT) {
+                            if (g_hdl_event_sig[hi]) {
+                                res = 0u;
+                                if (!g_hdl_event_manual[hi]) g_hdl_event_sig[hi] = false;
+                            } else {
+                                res = 0x102u;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_ev_mtx);
+            stdcall_ret(c, 2, res);
+            return;
+#else
+            if (c == g_main_cpu) {
+                /* If main thread is waiting on an event or joining a worker thread (e.g. Exit to Main Menu), wake and step workers until signaled */
+                int max_spins = (ms > 0) ? 64 : 1;
+                for (int sp = 0; sp < max_spins; ++sp) {
+                    int hi_chk = lookup_handle_idx(h);
+                    if (hi_chk < 0 || g_hdl_kind[hi_chk] != HK_EVENT || g_hdl_event_sig[hi_chk]) break;
+                    if (sp > 0) {
+                        for (int ti = 0; ti < MAX_COOP_THREADS; ++ti) {
+                            if (g_coop_threads[ti].used && g_coop_threads[ti].active && !g_coop_threads[ti].finished) {
+                                g_coop_threads[ti].wait_until_ms = 0.0;
+                            }
+                        }
+                    }
+                    step_coop_threads();
+                }
+            }
+            int hi = lookup_handle_idx(h);
+            uint32_t res = 0u;
+            if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT) {
+                CoopThread *wt = (c != g_main_cpu) ? find_coop_by_cpu(c) : NULL;
+                if (g_hdl_event_sig[hi]) {
+                    res = 0u;
+                    if (!g_hdl_event_manual[hi]) g_hdl_event_sig[hi] = false;
+                    if (wt) { wt->in_timed_wait = false; wt->wait_until_ms = 0.0; }
+                } else if (wt && ms > 0) {
+                    if (ms == 0xFFFFFFFFu) {
+                        /* Infinite wait: block at thunk EIP until signaled */
+                        c->halted = true;
+                        return;
+                    }
+                    double now_ms = emscripten_get_now();
+                    if (!wt->in_timed_wait) {
+                        wt->in_timed_wait = true;
+                        wt->wait_until_ms = now_ms + (double)ms;
+                        c->halted = true;
+                        return;
+                    }
+                    if (now_ms < wt->wait_until_ms) {
+                        c->halted = true;
+                        return;
+                    }
+                    /* Finite wait expired -> return WAIT_TIMEOUT so audio streaming loop refills streams.wav! */
+                    wt->in_timed_wait = false;
+                    wt->wait_until_ms = 0.0;
+                    res = 0x102u; /* WAIT_TIMEOUT */
+                } else {
+                    res = 0x102u; /* WAIT_TIMEOUT */
+                }
+            }
+            stdcall_ret(c, 2, res);
+            return;
+#endif
+        }
+        default:                       execute_thunk_cold(c, thunk_name); return;
+    }
+}
+
+static void fill_win32_find_data(uint8_t *dst32, const Hm2DirEntry *ent) {
+    memset(dst32, 0, 320);
+    uint32_t attr = ent->is_dir ? 0x10u : 0x80u;
+    memcpy(dst32 + 0,  &attr, 4);
+    uint32_t sz_hi = (uint32_t)(ent->size >> 32);
+    uint32_t sz_lo = (uint32_t)(ent->size & 0xFFFFFFFFu);
+    memcpy(dst32 + 28, &sz_hi, 4);
+    memcpy(dst32 + 32, &sz_lo, 4);
+    snprintf((char *)(dst32 + 44), 260, "%s", ent->name);
+}
+
+static void execute_thunk_cold(Hm2CpuState *c, const char *thunk_name) {
+    const char *bang = strchr(thunk_name, '!');
+    const char *fn = bang ? (bang + 1) : thunk_name;
+
+    if (strcmp(fn, "TlsGetValue") != 0 && strcmp(fn, "TlsSetValue") != 0 &&
+        strcmp(fn, "HeapAlloc") != 0 && strcmp(fn, "HeapFree") != 0 &&
+        strcmp(fn, "EnterCriticalSection") != 0 && strcmp(fn, "LeaveCriticalSection") != 0) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "ret=0x%08X a0=0x%08X", hm2_r32(c, c->esp), arg32(c, 0));
+        trace_push(thunk_name, buf);
+    }
+
+    if (strncmp(thunk_name, "COM!", 4) == 0) { handle_com_thunk(c, fn); return; }
+
+    /* ---- OPENGL32.dll ---- */
+    if (hm2_strnicmp(thunk_name, "OPENGL32", 8) == 0) {
+        if (strcmp(fn, "glGenTextures") == 0) {
+            hm2_gl1_gen_textures((int32_t)arg32(c,0), (uint32_t *)(c->mem_base + arg32(c,1)));
+            stdcall_ret(c, 2, 0); return;
+        }
+        if (strcmp(fn, "glDeleteTextures") == 0) {
+            hm2_gl1_delete_textures((int32_t)arg32(c,0), (const uint32_t *)(c->mem_base + arg32(c,1)));
+            stdcall_ret(c, 2, 0); return;
+        }
+        if (strcmp(fn, "glTexImage2D") == 0) {
+            uint32_t pix = arg32(c, 8);
+            hm2_gl1_tex_image_2d(arg32(c,0), (int32_t)arg32(c,1), (int32_t)arg32(c,2), (int32_t)arg32(c,3),
+                                 (int32_t)arg32(c,4), (int32_t)arg32(c,5), arg32(c,6), arg32(c,7),
+                                 pix ? (const void *)(c->mem_base + pix) : NULL);
+            stdcall_ret(c, 9, 0); return;
+        }
+        if (strcmp(fn, "glTexSubImage2D") == 0) {
+            uint32_t pix = arg32(c, 8);
+            hm2_gl1_tex_sub_image_2d(arg32(c,0), (int32_t)arg32(c,1), (int32_t)arg32(c,2), (int32_t)arg32(c,3),
+                                     (int32_t)arg32(c,4), (int32_t)arg32(c,5), arg32(c,6), arg32(c,7),
+                                     pix ? (const void *)(c->mem_base + pix) : NULL);
+            stdcall_ret(c, 9, 0); return;
+        }
+        if (strcmp(fn, "glFrustum") == 0) {
+            hm2_gl1_frustum(argf64_slot(c,0), argf64_slot(c,2), argf64_slot(c,4), argf64_slot(c,6), argf64_slot(c,8), argf64_slot(c,10));
+            stdcall_ret(c, 12, 0); return;
+        }
+        if (strcmp(fn, "glOrtho") == 0) {
+            hm2_gl1_ortho(argf64_slot(c,0), argf64_slot(c,2), argf64_slot(c,4), argf64_slot(c,6), argf64_slot(c,8), argf64_slot(c,10));
+            stdcall_ret(c, 12, 0); return;
+        }
+        if (strcmp(fn, "glRasterPos2i") == 0) { hm2_gl1_raster_pos2i((int32_t)arg32(c,0), (int32_t)arg32(c,1)); stdcall_ret(c, 2, 0); return; }
+        if (strcmp(fn, "glReadPixels") == 0)  { hm2_gl1_read_pixels((int32_t)arg32(c,0), (int32_t)arg32(c,1), (int32_t)arg32(c,2), (int32_t)arg32(c,3), arg32(c,4), arg32(c,5), c->mem_base + arg32(c,6)); stdcall_ret(c, 7, 0); return; }
+        if (strcmp(fn, "glGetIntegerv") == 0) { hm2_gl1_get_integerv(arg32(c,0), (int32_t *)(c->mem_base + arg32(c,1))); stdcall_ret(c, 2, 0); return; }
+        if (strcmp(fn, "glGetString") == 0) {
+            uint32_t sname = arg32(c, 0);
+            uint32_t *slot = &g_gl_str_vendor;
+            if (sname == 0x1F01u) slot = &g_gl_str_renderer;
+            else if (sname == 0x1F02u) slot = &g_gl_str_version;
+            else if (sname == 0x1F03u) slot = &g_gl_str_exts;
+            if (*slot == 0) {
+                const char *val = hm2_gl1_get_string(sname);
+                size_t sl = strlen(val) + 1;
+                *slot = hm2_rt_arena_alloc(c, (uint32_t)sl);
+                memcpy(c->mem_base + *slot, val, sl);
+            }
+            stdcall_ret(c, 1, *slot); return;
+        }
+        if (strcmp(fn, "wglCreateContext") == 0) { stdcall_ret(c, 1, 0x00C00001u); return; }
+        if (strcmp(fn, "wglMakeCurrent") == 0)   { hm2_gl1_reset_state_shadow(); stdcall_ret(c, 2, 1u); return; }
+        if (strcmp(fn, "wglDeleteContext") == 0) { stdcall_ret(c, 1, 1u); return; }
+        if (strcmp(fn, "wglGetProcAddress") == 0) {
+            const char *proc = arg32(c,0) ? (const char *)(c->mem_base + arg32(c,0)) : "";
+            if (strcmp(proc, "glCompressedTexImage2DARB") == 0 || strcmp(proc, "glCompressedTexImage2D") == 0) {
+                stdcall_ret(c, 1, hm2_rt_register_thunk("OPENGL32.dll!glCompressedTexImage2DARB")); return;
+            }
+            if (strcmp(proc, "glBlendEquationEXT") == 0 || strcmp(proc, "glBlendEquation") == 0) {
+                stdcall_ret(c, 1, hm2_rt_register_thunk("OPENGL32.dll!glBlendEquationEXT")); return;
+            }
+            stdcall_ret(c, 1, 0u); return;
+        }
+    }
+
+    /* ---- GDI32 / DINPUT8 / DSOUND / EAX / ADVAPI32 ---- */
+    if (hm2_strnicmp(thunk_name, "GDI32", 5) == 0) {
+        if (strcmp(fn, "GetStockObject") == 0)      { stdcall_ret(c, 1, 0x00030001u); return; }
+        if (strcmp(fn, "ChoosePixelFormat") == 0)   { stdcall_ret(c, 2, 1u); return; }
+        if (strcmp(fn, "DescribePixelFormat") == 0) {
+            uint32_t ppfd = arg32(c, 3);
+            if (ppfd) {
+                uint8_t pfd[40];
+                memset(pfd, 0, sizeof(pfd));
+                /* nSize=40, nVersion=1, dwFlags=PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER (0x25) */
+                pfd[0] = 40; pfd[2] = 1;
+                pfd[4] = 0x25;
+                pfd[8] = 0;   /* PFD_TYPE_RGBA */
+                pfd[9] = 32;  /* cColorBits */
+                pfd[10] = 8; pfd[11] = 16; /* Red */
+                pfd[12] = 8; pfd[13] = 8;  /* Green */
+                pfd[14] = 8; pfd[15] = 0;  /* Blue */
+                pfd[16] = 8; pfd[17] = 24; /* Alpha */
+                pfd[23] = 24; /* cDepthBits */
+                pfd[24] = 8;  /* cStencilBits */
+                memcpy(c->mem_base + ppfd, pfd, sizeof(pfd));
+            }
+            stdcall_ret(c, 4, 1u); return;
+        }
+        if (strcmp(fn, "GetPixelFormat") == 0)      { stdcall_ret(c, 1, 1u); return; }
+        if (strcmp(fn, "SetPixelFormat") == 0)      { stdcall_ret(c, 3, 1u); return; }
+        if (strcmp(fn, "SetDeviceGammaRamp") == 0)  { stdcall_ret(c, 2, 1u); return; }
+        if (strcmp(fn, "GetDeviceCaps") == 0) {
+            int cap = (int)arg32(c, 1);
+            int val = (cap == 12 /* BITSPIXEL */) ? 32 : ((cap == 8 /* HORZRES */) ? g_fb_w : ((cap == 10 /* VERTRES */) ? g_fb_h : 1));
+            stdcall_ret(c, 2, (uint32_t)val); return;
+        }
+        if (strcmp(fn, "SwapBuffers") == 0) { handle_swap_buffers(c); stdcall_ret(c, 1, 1u); return; }
+    }
+    if (hm2_strnicmp(thunk_name, "DINPUT8", 7) == 0) {
+        if (arg32(c, 3)) hm2_w32(c, arg32(c, 3), create_com_obj(c, g_vt_dinput8, 0, 0));
+        stdcall_ret(c, 5, 0); return;
+    }
+    if (hm2_strnicmp(thunk_name, "DSOUND", 6) == 0 || hm2_strnicmp(thunk_name, "EAX", 3) == 0) {
+        if (strcmp(fn, "ord_2") == 0 || strcmp(fn, "DirectSoundEnumerateA") == 0) {
+            uint32_t cb_va = arg32(c, 0), ctx = arg32(c, 1);
+            if (cb_va) {
+                uint32_t dstr = hm2_rt_arena_alloc(c, 64);
+                memcpy(c->mem_base + dstr, "WebAudio Driver", 16);
+                uint32_t args[4] = { 0u, dstr, dstr, ctx };
+                hm2_rt_invoke_stdcall_callback(c, cb_va, 4, args);
+            }
+            stdcall_ret(c, 2, 0); return;
+        }
+        if (arg32(c, 1)) hm2_w32(c, arg32(c, 1), create_com_obj(c, g_vt_dsound8, 0, 0));
+        stdcall_ret(c, 3, 0); return;
+    }
+    if (hm2_strnicmp(thunk_name, "ADVAPI32", 8) == 0) {
+        if (strcmp(fn, "RegOpenKeyExA") == 0)   { if (arg32(c,4)) hm2_w32(c, arg32(c,4), 0x5001u); stdcall_ret(c, 5, 0); return; }
+        if (strcmp(fn, "RegCreateKeyExA") == 0) { if (arg32(c,7)) hm2_w32(c, arg32(c,7), 0x5001u); stdcall_ret(c, 9, 0); return; }
+        if (strcmp(fn, "RegQueryValueExA") == 0){ stdcall_ret(c, 6, 2u); return; }
+        if (strcmp(fn, "RegCloseKey") == 0)     { stdcall_ret(c, 1, 0); return; }
+    }
+
+    /* ---- USER32.dll ---- */
+    if (hm2_strnicmp(thunk_name, "USER32", 6) == 0) {
+        static bool s_in_wndproc = false;
+        if (strcmp(fn, "RegisterClassExA") == 0) { uint32_t wcx = arg32(c,0); if (wcx) g_guest_wndproc_va = hm2_r32(c, wcx+8); stdcall_ret(c, 1, 0xC001u); return; }
+        if (strcmp(fn, "GetClassInfoExA") == 0)  { stdcall_ret(c, 3, 0); return; }
+        if (strcmp(fn, "UnregisterClassA") == 0) { stdcall_ret(c, 2, 1); return; }
+        if (strcmp(fn, "CreateWindowExA") == 0)  { stdcall_ret(c, 12, 0x00020001u); return; }
+        if (strcmp(fn, "DestroyWindow") == 0)    { stdcall_ret(c, 1, 1); return; }
+        if (strcmp(fn, "ShowWindow") == 0) {
+            uint32_t ncmd = arg32(c, 1);
+            if (ncmd != 0 && g_guest_wndproc_va && !s_in_wndproc) {
+                s_in_wndproc = true;
+                uint32_t a_sz[4]  = { 0x00020001u, 0x0005u /* WM_SIZE */, 0u, ((uint32_t)g_fb_h << 16) | (uint32_t)g_fb_w };
+                uint32_t a_aa[4]  = { 0x00020001u, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u };
+                uint32_t a_ac[4]  = { 0x00020001u, 0x0006u /* WM_ACTIVATE */, 1u, 0u };
+                uint32_t a_fc[4]  = { 0x00020001u, 0x0007u /* WM_SETFOCUS */, 0u, 0u };
+                hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, a_sz);
+                hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, a_aa);
+                hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, a_ac);
+                hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, a_fc);
+                s_in_wndproc = false;
+            }
+            stdcall_ret(c, 2, 1); return;
+        }
+        if (strcmp(fn, "SetForegroundWindow") == 0 || strcmp(fn, "SetFocus") == 0) {
+            if (g_guest_wndproc_va && !s_in_wndproc) {
+                s_in_wndproc = true;
+                uint32_t a_aa[4] = { 0x00020001u, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u };
+                uint32_t a_ac[4] = { 0x00020001u, 0x0006u /* WM_ACTIVATE */, 1u, 0u };
+                uint32_t a_fc[4] = { 0x00020001u, 0x0007u /* WM_SETFOCUS */, 0u, 0u };
+                hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, a_aa);
+                hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, a_ac);
+                hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, a_fc);
+                s_in_wndproc = false;
+            }
+            stdcall_ret(c, 1, 0x00020001u); return;
+        }
+        if (strcmp(fn, "SetCapture") == 0 || strcmp(fn, "GetActiveWindow") == 0) { stdcall_ret(c, (strcmp(fn,"GetActiveWindow")==0)?0:1, 0x00020001u); return; }
+        if (strcmp(fn, "GetDesktopWindow") == 0) { stdcall_ret(c, 0, 0x00020000u); return; }
+        if (strcmp(fn, "GetLastActivePopup") == 0) { stdcall_ret(c, 1, arg32(c,0)); return; }
+        if (strcmp(fn, "GetParent") == 0 || strcmp(fn, "FindWindowA") == 0) { stdcall_ret(c, (strcmp(fn,"GetParent")==0)?1:2, 0); return; }
+        if (strcmp(fn, "GetDC") == 0 || strcmp(fn, "GetWindowDC") == 0) { stdcall_ret(c, 1, 0x00040001u); return; }
+        if (strcmp(fn, "ReleaseDC") == 0)        { stdcall_ret(c, 2, 1); return; }
+        if (strcmp(fn, "GetClientRect") == 0 || strcmp(fn, "GetWindowRect") == 0) {
+            uint32_t rc = arg32(c, 1);
+            if (rc) { hm2_w32(c, rc, 0); hm2_w32(c, rc+4, 0); hm2_w32(c, rc+8, (uint32_t)g_fb_w); hm2_w32(c, rc+12, (uint32_t)g_fb_h); }
+            stdcall_ret(c, 2, 1); return;
+        }
+        if (strcmp(fn, "AdjustWindowRectEx") == 0) { stdcall_ret(c, 4, 1); return; }
+        if (strcmp(fn, "MoveWindow") == 0)         { stdcall_ret(c, 6, 1); return; }
+        if (strcmp(fn, "SetWindowPos") == 0)       { stdcall_ret(c, 7, 1); return; }
+        if (strcmp(fn, "SetWindowTextA") == 0)     { stdcall_ret(c, 2, 1); return; }
+        if (strcmp(fn, "SetWindowLongA") == 0) {
+            int idx = (int)arg32(c,1); uint32_t val = arg32(c,2);
+            uint32_t prev = (idx == -4) ? g_guest_wndproc_va : 0;
+            if (idx == -4 && val) g_guest_wndproc_va = val;
+            stdcall_ret(c, 3, prev); return;
+        }
+        if (strcmp(fn, "GetWindowLongA") == 0) { stdcall_ret(c, 2, (arg32(c,1) == (uint32_t)-4) ? g_guest_wndproc_va : 0x80000000u); return; }
+        if (strcmp(fn, "DefWindowProcA") == 0) { stdcall_ret(c, 4, 0); return; }
+        if (strcmp(fn, "GetSystemMetrics") == 0) {
+            int idx = (int)arg32(c, 0);
+            stdcall_ret(c, 1, (uint32_t)((idx == 0) ? g_fb_w : ((idx == 1) ? g_fb_h : 0))); return;
+        }
+        if (strcmp(fn, "SystemParametersInfoA") == 0) { stdcall_ret(c, 4, 1); return; }
+        if (strcmp(fn, "EnumDisplaySettingsA") == 0) {
+            uint32_t modeNum = arg32(c,1), devm = arg32(c,2);
+            if (modeNum > 4) { stdcall_ret(c, 3, 0); return; }
+            if (devm) {
+                memset(c->mem_base + devm, 0, 156);
+                hm2_w16(c, devm + 36, 156);
+                hm2_w32(c, devm + 104, 32);
+                hm2_w32(c, devm + 108, (uint32_t)g_fb_w);
+                hm2_w32(c, devm + 112, (uint32_t)g_fb_h);
+                hm2_w32(c, devm + 120, 60);
+            }
+            stdcall_ret(c, 3, 1); return;
+        }
+        if (strcmp(fn, "ChangeDisplaySettingsA") == 0) { stdcall_ret(c, 2, 0); return; }
+        if (strcmp(fn, "LoadCursorA") == 0 || strcmp(fn, "LoadIconA") == 0) { stdcall_ret(c, 2, 0x00050001u); return; }
+        if (strcmp(fn, "GetCursor") == 0 || strcmp(fn, "SetCursor") == 0) { stdcall_ret(c, (strcmp(fn,"SetCursor")==0)?1:0, 0x00050001u); return; }
+        if (strcmp(fn, "ShowCursor") == 0) { int sh = (int)arg32(c,0); stdcall_ret(c, 1, sh ? 1u : (uint32_t)-1); return; }
+        if (strcmp(fn, "ReleaseCapture") == 0) { stdcall_ret(c, 0, 1); return; }
+        if (strcmp(fn, "ClipCursor") == 0)     { stdcall_ret(c, 1, 1); return; }
+        if (strcmp(fn, "SetCursorPos") == 0)   { g_mouse_x = (int32_t)arg32(c,0); g_mouse_y = (int32_t)arg32(c,1); stdcall_ret(c, 2, 1); return; }
+        if (strcmp(fn, "ScreenToClient") == 0 || strcmp(fn, "ClientToScreen") == 0) { stdcall_ret(c, 2, 1); return; }
+        if (strcmp(fn, "GetKeyboardState") == 0) {
+            pump_js_input();
+            uint32_t dst = arg32(c, 0);
+            if (dst) {
+                uint8_t *ks = c->mem_base + dst;
+                memset(ks, 0, 256);
+                ks[0x01] = g_mouse_btns[0]; ks[0x02] = g_mouse_btns[1]; ks[0x04] = g_mouse_btns[2];
+                ks[0x1B] = g_dik_state[0x01]; ks[0x0D] = g_dik_state[0x1C]; ks[0x20] = g_dik_state[0x39];
+                ks[0x10] = g_dik_state[0x2A]; ks[0x26] = g_dik_state[0xC8]; ks[0x28] = g_dik_state[0xD0];
+                ks[0x25] = g_dik_state[0xCB]; ks[0x27] = g_dik_state[0xCD];
+                ks['W']  = g_dik_state[0x11]; ks['A']  = g_dik_state[0x1E];
+                ks['S']  = g_dik_state[0x1F]; ks['D']  = g_dik_state[0x20];
+            }
+            stdcall_ret(c, 1, 1); return;
+        }
+        if (strcmp(fn, "MapVirtualKeyA") == 0) { stdcall_ret(c, 2, arg32(c,0)); return; }
+        if (strcmp(fn, "GetKeyNameTextA") == 0) {
+            uint32_t lparam = arg32(c,0), buf = arg32(c,1), cap = arg32(c,2);
+            uint32_t sc = (lparam >> 16) & 0xFFu;
+            const char *kn = "Key";
+            switch (sc) {
+                case 0x01: kn = "Esc"; break;
+                case 0x02: kn = "1"; break; case 0x03: kn = "2"; break; case 0x04: kn = "3"; break;
+                case 0x05: kn = "4"; break; case 0x06: kn = "5"; break; case 0x07: kn = "6"; break;
+                case 0x08: kn = "7"; break; case 0x09: kn = "8"; break; case 0x0A: kn = "9"; break;
+                case 0x0B: kn = "0"; break; case 0x0E: kn = "Backspace"; break; case 0x0F: kn = "Tab"; break;
+                case 0x10: kn = "Q"; break; case 0x11: kn = "W"; break; case 0x12: kn = "E"; break;
+                case 0x13: kn = "R"; break; case 0x14: kn = "T"; break; case 0x15: kn = "Y"; break;
+                case 0x16: kn = "U"; break; case 0x17: kn = "I"; break; case 0x18: kn = "O"; break;
+                case 0x19: kn = "P"; break; case 0x1C: kn = "Enter"; break; case 0x1D: kn = "Ctrl"; break;
+                case 0x1E: kn = "A"; break; case 0x1F: kn = "S"; break; case 0x20: kn = "D"; break;
+                case 0x21: kn = "F"; break; case 0x22: kn = "G"; break; case 0x23: kn = "H"; break;
+                case 0x24: kn = "J"; break; case 0x25: kn = "K"; break; case 0x26: kn = "L"; break;
+                case 0x2A: kn = "Shift"; break; case 0x2C: kn = "Z"; break; case 0x2D: kn = "X"; break;
+                case 0x2E: kn = "C"; break; case 0x2F: kn = "V"; break; case 0x30: kn = "B"; break;
+                case 0x31: kn = "N"; break; case 0x32: kn = "M"; break; case 0x36: kn = "RShift"; break;
+                case 0x38: kn = "Alt"; break; case 0x39: kn = "Space"; break; case 0x3A: kn = "CapsLock"; break;
+                case 0xC8: case 0x48: kn = "Up"; break;
+                case 0xD0: case 0x50: kn = "Down"; break;
+                case 0xCB: case 0x4B: kn = "Left"; break;
+                case 0xCD: case 0x4D: kn = "Right"; break;
+                default: break;
+            }
+            size_t kl = strlen(kn);
+            if (buf && cap > 1) {
+                if (kl >= cap) kl = cap - 1;
+                memcpy(c->mem_base + buf, kn, kl);
+                c->mem_base[buf + kl] = '\0';
+            }
+            stdcall_ret(c, 3, (uint32_t)kl); return;
+        }
+        if (strcmp(fn, "ToAscii") == 0) { stdcall_ret(c, 5, 0); return; }
+        if (strcmp(fn, "GetMessageA") == 0) { stdcall_ret(c, 4, 0); return; }
+        if (strcmp(fn, "TranslateMessage") == 0 || strcmp(fn, "WaitMessage") == 0) { stdcall_ret(c, (strcmp(fn,"WaitMessage")==0)?0:1, 1); return; }
+        if (strcmp(fn, "DispatchMessageA") == 0 || strcmp(fn, "RegisterWindowMessageA") == 0) { stdcall_ret(c, 1, 0); return; }
+        if (strcmp(fn, "PostMessageA") == 0) { stdcall_ret(c, 4, 1); return; }
+        if (strcmp(fn, "SendMessageA") == 0) {
+            uint32_t hwnd = arg32(c,0), msg = arg32(c,1), wp = arg32(c,2), lp = arg32(c,3);
+            uint32_t res = 0;
+            if (hwnd == 0x00020001u && g_guest_wndproc_va) {
+                uint32_t args[4] = { hwnd, msg, wp, lp };
+                res = hm2_rt_invoke_stdcall_callback(c, g_guest_wndproc_va, 4, args);
+            }
+            stdcall_ret(c, 4, res); return;
+        }
+        if (strcmp(fn, "PostQuitMessage") == 0) { c->halted = true; stdcall_ret(c, 1, 0); return; }
+        if (strcmp(fn, "MessageBoxA") == 0) {
+            const char *txt = arg32(c,1) ? (const char *)(c->mem_base + arg32(c,1)) : "";
+            fprintf(stderr, "[HM2 MessageBoxA] %s\n", txt);
+            trace_dump();
+            fflush(stderr);
+            stdcall_ret(c, 4, 1); return;
+        }
+        if (strcmp(fn, "wsprintfA") == 0 || strcmp(fn, "wvsprintfA") == 0) {
+            bool is_va = (strcmp(fn, "wvsprintfA") == 0);
+            uint32_t dst32 = is_va ? arg32(c, 0) : hm2_r32(c, c->esp + 4);
+            uint32_t fmt32 = is_va ? arg32(c, 1) : hm2_r32(c, c->esp + 8);
+            uint32_t vap   = is_va ? arg32(c, 2) : (c->esp + 12);
+            char *dst = (char *)(c->mem_base + dst32);
+            const char *fmt = fmt32 ? (const char *)(c->mem_base + fmt32) : "";
+            size_t o = 0;
+            for (size_t i = 0; fmt[i] && o < 1000; ++i) {
+                if (fmt[i] != '%') { dst[o++] = fmt[i]; continue; }
+                i++;
+                if (fmt[i] == '%') { dst[o++] = '%'; continue; }
+                char spec[32] = "%";
+                size_t si = 1;
+                while (fmt[i] && strchr("-+0 #0123456789.hlI", fmt[i]) && si < 28) {
+                    if (fmt[i] != 'h' && fmt[i] != 'l' && fmt[i] != 'I') spec[si++] = fmt[i];
+                    i++;
+                }
+                char conv = fmt[i];
+                if (!conv) break;
+                spec[si++] = conv; spec[si] = '\0';
+                uint32_t av = hm2_r32(c, vap); vap += 4;
+                char chunk[512] = {0};
+                if (conv == 's' || conv == 'S') snprintf(chunk, sizeof(chunk), spec, av ? (const char *)(c->mem_base + av) : "(null)");
+                else if (conv == 'c') snprintf(chunk, sizeof(chunk), spec, (int)(av & 0xFFu));
+                else if (conv == 'd' || conv == 'i') snprintf(chunk, sizeof(chunk), spec, (int32_t)av);
+                else snprintf(chunk, sizeof(chunk), spec, av);
+                size_t cl = strlen(chunk);
+                if (o + cl < 1020) { memcpy(dst + o, chunk, cl); o += cl; }
+            }
+            dst[o] = '\0';
+            if (is_va) stdcall_ret(c, 3, (uint32_t)o);
+            else { uint32_t rip = hm2_pop32(c); c->eax = (uint32_t)o; c->eip = rip; }
+            return;
+        }
+    }
+
+    /* ---- KERNEL32.dll ---- */
+    if (strcmp(fn, "GetVersion") == 0) { stdcall_ret(c, 0, 0x0A280105u); return; }
+    if (strcmp(fn, "IsProcessorFeaturePresent") == 0) { stdcall_ret(c, 1, 0u); return; }
+    if (strcmp(fn, "GetTickCount") == 0 || strcmp(fn, "timeGetTime") == 0) { stdcall_ret(c, 0, (uint32_t)hm2_time_ms()); return; }
+    if (strcmp(fn, "GetVersionExA") == 0) {
+        uint32_t lp = arg32(c,0);
+        if (lp) { hm2_w32(c, lp+4, 5); hm2_w32(c, lp+8, 1); hm2_w32(c, lp+12, 2600); hm2_w32(c, lp+16, 2); }
+        stdcall_ret(c, 1, 1); return;
+    }
+    if (strcmp(fn, "GetCommandLineA") == 0) {
+        static uint32_t s_cmd = 0;
+        if (!s_cmd) { s_cmd = hm2_rt_arena_alloc(c, 64); memcpy(c->mem_base + s_cmd, "hitman2.exe", 12); }
+        stdcall_ret(c, 0, s_cmd); return;
+    }
+    if (strcmp(fn, "GetStartupInfoA") == 0) { if (arg32(c,0)) memset(c->mem_base + arg32(c,0), 0, 68); stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "GetModuleHandleA") == 0) {
+        uint32_t nm = arg32(c,0);
+        if (!nm) { stdcall_ret(c, 1, 0x00400000u); return; }
+        stdcall_ret(c, 1, hm2_rt_load_pe_dll(c, (const char *)(c->mem_base + nm), false)); return;
+    }
+    if (strcmp(fn, "GetModuleFileNameA") == 0) {
+        uint32_t buf = arg32(c,1), cap = arg32(c,2);
+        const char *fake = "C:\\hm2\\game_files\\hitman2.exe";
+        size_t l = strlen(fake);
+        if (buf && cap > l) memcpy(c->mem_base + buf, fake, l + 1);
+        stdcall_ret(c, 3, (uint32_t)l); return;
+    }
+    if (strcmp(fn, "LoadLibraryA") == 0) {
+        const char *nm = (const char *)(c->mem_base + arg32(c,0));
+        uint32_t hmod = hm2_rt_load_pe_dll(c, nm, true);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s -> 0x%08X", nm, hmod);
+        trace_push("LoadLibraryA", buf);
+        stdcall_ret(c, 1, hmod); return;
+    }
+    if (strcmp(fn, "FreeLibrary") == 0) { stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "GetProcAddress") == 0) {
+        uint32_t hmod = arg32(c,0), p = arg32(c,1);
+        uint32_t res = (p < 0x10000u)
+            ? hm2_rt_get_proc_address(c, hmod, (const char *)(uintptr_t)p, true)
+            : hm2_rt_get_proc_address(c, hmod, (const char *)(c->mem_base + p), false);
+        stdcall_ret(c, 2, res); return;
+    }
+    if (strcmp(fn, "HeapCreate") == 0)     { stdcall_ret(c, 3, 0x00BEEF01u); return; }
+    if (strcmp(fn, "HeapDestroy") == 0)    { stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "GetProcessHeap") == 0) { stdcall_ret(c, 0, 0x00BEEF01u); return; }
+    if (strcmp(fn, "HeapAlloc") == 0)      { stdcall_ret(c, 3, hm2_rt_arena_alloc(c, arg32(c,2))); return; }
+    if (strcmp(fn, "HeapReAlloc") == 0)    { stdcall_ret(c, 4, hm2_rt_arena_realloc(c, arg32(c,2), arg32(c,3))); return; }
+    if (strcmp(fn, "HeapSize") == 0)       { stdcall_ret(c, 3, hm2_rt_arena_msize(c, arg32(c,2))); return; }
+    if (strcmp(fn, "HeapFree") == 0)       { hm2_rt_arena_free(arg32(c,2)); stdcall_ret(c, 3, 1); return; }
+    if (strcmp(fn, "LocalFree") == 0)      { hm2_rt_arena_free(arg32(c,0)); stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "VirtualAlloc") == 0) {
+        uint32_t addr = arg32(c,0), sz = arg32(c,1);
+        if (addr != 0 && addr >= HM2_HEAP32_BASE && addr + sz < HM2_HEAP32_LIMIT) {
+            stdcall_ret(c, 4, addr); return;
+        }
+        stdcall_ret(c, 4, hm2_rt_arena_alloc(c, sz)); return;
+    }
+    if (strcmp(fn, "VirtualFree") == 0) {
+        uint32_t addr = arg32(c,0), sz = arg32(c,1), ftype = arg32(c,2);
+        if ((ftype & 0x8000u /* MEM_RELEASE */) || sz == 0) hm2_rt_arena_free(addr);
+        stdcall_ret(c, 3, 1); return;
+    }
+    if (strcmp(fn, "VirtualQuery") == 0) {
+        uint32_t addr = arg32(c,0), mbi = arg32(c,1), len = arg32(c,2);
+        if (mbi && len >= 28) {
+            hm2_w32(c, mbi+0, addr & ~0xFFFu); hm2_w32(c, mbi+4, 0x00400000u);
+            hm2_w32(c, mbi+8, 4u); hm2_w32(c, mbi+12, 0x10000u);
+            hm2_w32(c, mbi+16, 0x1000u); hm2_w32(c, mbi+20, 4u); hm2_w32(c, mbi+24, 0x20000u);
+        }
+        stdcall_ret(c, 3, 28u); return;
+    }
+    if (strcmp(fn, "IsBadReadPtr") == 0 || strcmp(fn, "IsBadWritePtr") == 0) { stdcall_ret(c, 2, (arg32(c,0) < 0x10000u) ? 1u : 0u); return; }
+    if (strcmp(fn, "IsBadCodePtr") == 0) { stdcall_ret(c, 1, (arg32(c,0) < 0x10000u) ? 1u : 0u); return; }
+    if (strcmp(fn, "GetStdHandle") == 0) { stdcall_ret(c, 1, 0x00000010u); return; }
+    if (strcmp(fn, "SetStdHandle") == 0) { stdcall_ret(c, 2, 1); return; }
+    if (strcmp(fn, "GetFileType") == 0)  { stdcall_ret(c, 1, (lookup_handle_idx(arg32(c,0)) >= 0) ? 1u : 2u); return; }
+    if (strcmp(fn, "SetHandleCount") == 0) { stdcall_ret(c, 1, arg32(c,0)); return; }
+    if (strcmp(fn, "GetACP") == 0 || strcmp(fn, "GetOEMCP") == 0) { stdcall_ret(c, 0, 1252u); return; }
+    if (strcmp(fn, "GetCPInfo") == 0) {
+        uint32_t lp = arg32(c,1);
+        if (lp) { memset(c->mem_base + lp, 0, 20); hm2_w32(c, lp, 1); hm2_w8(c, lp+4, '?'); }
+        stdcall_ret(c, 2, 1); return;
+    }
+    if (strcmp(fn, "GetEnvironmentStrings") == 0 || strcmp(fn, "GetEnvironmentStringsW") == 0) { stdcall_ret(c, 0, hm2_rt_arena_alloc(c, 8)); return; }
+    if (strcmp(fn, "FreeEnvironmentStringsA") == 0 || strcmp(fn, "FreeEnvironmentStringsW") == 0) { stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "GetEnvironmentVariableA") == 0) { stdcall_ret(c, 3, 0); return; }
+    if (strcmp(fn, "SetEnvironmentVariableA") == 0) { stdcall_ret(c, 2, 1); return; }
+
+    /* CP1252 / UTF-16LE NLS helpers */
+    if (strcmp(fn, "WideCharToMultiByte") == 0) {
+        const uint16_t *ws = arg32(c,2) ? (const uint16_t *)(c->mem_base + arg32(c,2)) : NULL;
+        int cch = (int)arg32(c,3);
+        char *dst = arg32(c,4) ? (char *)(c->mem_base + arg32(c,4)) : NULL;
+        int cb = (int)arg32(c,5);
+        int out = 0;
+        if (ws) {
+            for (int i = 0; (cch < 0 || i < cch); ++i) {
+                uint16_t ch = ws[i];
+                if (!dst || out < cb) {
+                    if (dst) dst[out] = (ch < 0x100u) ? (char)(uint8_t)ch : '?';
+                }
+                out++;
+                if (cch < 0 && ch == 0) break;
+            }
+        }
+        stdcall_ret(c, 8, (uint32_t)out); return;
+    }
+    if (strcmp(fn, "MultiByteToWideChar") == 0) {
+        const uint8_t *src = arg32(c,2) ? (const uint8_t *)(c->mem_base + arg32(c,2)) : NULL;
+        int cb = (int)arg32(c,3);
+        uint16_t *wdst = arg32(c,4) ? (uint16_t *)(c->mem_base + arg32(c,4)) : NULL;
+        int cch = (int)arg32(c,5);
+        int out = 0;
+        if (src) {
+            for (int i = 0; (cb < 0 || i < cb); ++i) {
+                uint8_t b = src[i];
+                if (!wdst || out < cch) {
+                    if (wdst) wdst[out] = (uint16_t)b;
+                }
+                out++;
+                if (cb < 0 && b == 0) break;
+            }
+        }
+        stdcall_ret(c, 6, (uint32_t)out); return;
+    }
+    if (strcmp(fn, "LCMapStringA") == 0) {
+        uint32_t flags = arg32(c,1);
+        const char *src = arg32(c,2) ? (const char *)(c->mem_base + arg32(c,2)) : "";
+        int cch_src = (int)arg32(c,3);
+        char *dst = arg32(c,4) ? (char *)(c->mem_base + arg32(c,4)) : NULL;
+        int cch_dst = (int)arg32(c,5);
+        int len = (cch_src < 0) ? ((int)strlen(src) + 1) : cch_src;
+        if (dst && cch_dst > 0) {
+            int n = (len < cch_dst) ? len : cch_dst;
+            for (int i = 0; i < n; ++i) {
+                unsigned char ch = (unsigned char)src[i];
+                if (flags & 0x100u) ch = (unsigned char)tolower(ch);
+                else if (flags & 0x200u) ch = (unsigned char)toupper(ch);
+                dst[i] = (char)ch;
+            }
+        }
+        stdcall_ret(c, 6, (uint32_t)len); return;
+    }
+    if (strcmp(fn, "LCMapStringW") == 0) {
+        uint32_t flags = arg32(c,1);
+        const uint16_t *src = arg32(c,2) ? (const uint16_t *)(c->mem_base + arg32(c,2)) : NULL;
+        int cch_src = (int)arg32(c,3);
+        uint16_t *dst = arg32(c,4) ? (uint16_t *)(c->mem_base + arg32(c,4)) : NULL;
+        int cch_dst = (int)arg32(c,5);
+        int len = 0;
+        if (src) {
+            if (cch_src < 0) { while (src[len]) len++; len++; }
+            else len = cch_src;
+            if (dst && cch_dst > 0) {
+                int n = (len < cch_dst) ? len : cch_dst;
+                for (int i = 0; i < n; ++i) {
+                    uint16_t ch = src[i];
+                    if (ch < 128) {
+                        if (flags & 0x100u) ch = (uint16_t)tolower((int)ch);
+                        else if (flags & 0x200u) ch = (uint16_t)toupper((int)ch);
+                    }
+                    dst[i] = ch;
+                }
+            }
+        }
+        stdcall_ret(c, 6, (uint32_t)len); return;
+    }
+    if (strcmp(fn, "GetStringTypeA") == 0) {
+        const uint8_t *src = arg32(c,2) ? (c->mem_base + arg32(c,2)) : NULL;
+        int cnt = (int)arg32(c,3);
+        uint16_t *out = arg32(c,4) ? (uint16_t *)(c->mem_base + arg32(c,4)) : NULL;
+        if (src && out) {
+            int len = (cnt < 0) ? ((int)strlen((const char *)src) + 1) : cnt;
+            for (int i = 0; i < len; ++i) out[i] = ctype1_for_char(src[i]);
+        }
+        stdcall_ret(c, 5, 1); return;
+    }
+    if (strcmp(fn, "GetStringTypeW") == 0) {
+        const uint16_t *src = arg32(c,1) ? (const uint16_t *)(c->mem_base + arg32(c,1)) : NULL;
+        int cnt = (int)arg32(c,2);
+        uint16_t *out = arg32(c,3) ? (uint16_t *)(c->mem_base + arg32(c,3)) : NULL;
+        if (src && out) {
+            int len = 0;
+            if (cnt < 0) { while (src[len]) len++; len++; }
+            else len = cnt;
+            for (int i = 0; i < len; ++i) out[i] = (src[i] < 256) ? ctype1_for_char((unsigned char)src[i]) : 0x0100u;
+        }
+        stdcall_ret(c, 4, 1); return;
+    }
+    if (strcmp(fn, "CompareStringA") == 0) {
+        const char *s1 = (const char *)(c->mem_base + arg32(c,2));
+        const char *s2 = (const char *)(c->mem_base + arg32(c,4));
+        int r = (arg32(c,1) & 1u) ? hm2_stricmp(s1, s2) : strcmp(s1, s2);
+        stdcall_ret(c, 6, (r < 0) ? 1u : ((r > 0) ? 3u : 2u)); return;
+    }
+    if (strcmp(fn, "CompareStringW") == 0) { stdcall_ret(c, 6, 2u); return; }
+
+    /* File I/O routed through POSIX/MEMFS/IDBFS + Mod Overlay VFS */
+    if (strcmp(fn, "CreateFileA") == 0) {
+        const char *fname = (const char *)(c->mem_base + arg32(c,0));
+        uint32_t access   = arg32(c,1);
+        uint32_t disp     = arg32(c,4);
+        char rel[HM2_MAX_PATH];
+        normalize_rel_path(c, fname, rel);
+        trace_push("CreateFileA", rel);
+
+        if ((hm2_stricmp(rel, "Hitman2.ini") == 0 || hm2_stricmp(rel, "main.ini") == 0) && !(access & 0x40000000u /* GENERIC_WRITE */)) {
+            size_t ini_sz = 0;
+            uint8_t *ini_buf = build_virtual_hitman2_ini(c->cfg, c->boot_scene_override, &ini_sz);
+            stdcall_ret(c, 7, alloc_mem_handle(ini_buf, ini_sz)); return;
+        }
+
+        char real_path[HM2_MAX_PATH];
+        int oflags = O_RDONLY;
+        if (access & 0x40000000u) {
+            snprintf(real_path, sizeof(real_path), "%s/%s", c->cfg->userdata_dir, rel);
+            hm2_normalize_slashes(real_path);
+            ensure_parent_dirs_posix(real_path);
+            oflags = (access & 0x80000000u) ? O_RDWR : O_WRONLY;
+            if (disp == 2 /* CREATE_ALWAYS */) oflags |= O_CREAT | O_TRUNC;
+            else if (disp == 1 /* CREATE_NEW */) oflags |= O_CREAT | O_EXCL;
+            else if (disp == 4 /* OPEN_ALWAYS */) oflags |= O_CREAT;
+            else if (disp == 5 /* TRUNCATE_EXISTING */) oflags |= O_TRUNC;
+        } else {
+            snprintf(real_path, sizeof(real_path), "%s/%s", c->cfg->userdata_dir, rel);
+            hm2_normalize_slashes(real_path);
+            if (!hm2_path_exists(real_path)) {
+                if (!hm2_vfs_resolve_read(c->vfs, rel, real_path, NULL)) {
+                    g_last_error = 2u; /* ERROR_FILE_NOT_FOUND */
+                    stdcall_ret(c, 7, 0xFFFFFFFFu); return;
+                }
+                size_t rlen = strlen(real_path);
+                if (rlen > 4 && hm2_stricmp(real_path + rlen - 4, ".ZIP") == 0) {
+                    uint32_t mh = open_or_cache_patched_zip(c->i18n, c->vfs, real_path);
+                    if (mh != 0 && mh != 0xFFFFFFFFu) { stdcall_ret(c, 7, mh); return; }
+                }
+            }
+        }
+        int fd = open(real_path, oflags, 0644);
+        if (fd < 0) { g_last_error = 2u; stdcall_ret(c, 7, 0xFFFFFFFFu); return; }
+        g_last_error = 0;
+        stdcall_ret(c, 7, alloc_fd_handle(fd)); return;
+    }
+    if (strcmp(fn, "WriteFile") == 0) {
+        int hi = lookup_handle_idx(arg32(c,0));
+        uint32_t buf = arg32(c,1), to_wr = arg32(c,2), pwr = arg32(c,3);
+        if (hi < 0 || g_hdl_kind[hi] != HK_POSIX_FD) { if (pwr) hm2_w32(c, pwr, to_wr); stdcall_ret(c, 5, 1); return; }
+        ssize_t wr = write(g_hdl_fd[hi], buf ? (c->mem_base + buf) : NULL, to_wr);
+        if (wr > 0) hm2_js_mark_fs_dirty();
+        if (pwr) hm2_w32(c, pwr, (wr >= 0) ? (uint32_t)wr : 0u);
+        stdcall_ret(c, 5, (wr >= 0) ? 1u : 0u); return;
+    }
+    if (strcmp(fn, "GetFileSize") == 0) {
+        int hi = lookup_handle_idx(arg32(c,0));
+        uint32_t phigh = arg32(c,1);
+        if (hi < 0) { stdcall_ret(c, 2, 0xFFFFFFFFu); return; }
+        if (is_mem_hdl(g_hdl_kind[hi])) { if (phigh) hm2_w32(c, phigh, 0); stdcall_ret(c, 2, (uint32_t)g_hdl_mem[hi].size); return; }
+        struct stat st;
+        if (g_hdl_kind[hi] == HK_POSIX_FD && fstat(g_hdl_fd[hi], &st) == 0) {
+            if (phigh) hm2_w32(c, phigh, 0);
+            stdcall_ret(c, 2, (uint32_t)st.st_size); return;
+        }
+        stdcall_ret(c, 2, 0xFFFFFFFFu); return;
+    }
+    if (strcmp(fn, "SetEndOfFile") == 0 || strcmp(fn, "FlushFileBuffers") == 0) { stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "GetFileTime") == 0) { stdcall_ret(c, 4, 1); return; }
+    if (strcmp(fn, "CloseHandle") == 0) {
+        int hi = lookup_handle_idx(arg32(c,0));
+        if (hi >= 0) {
+            if (g_hdl_kind[hi] == HK_POSIX_FD && g_hdl_fd[hi] >= 0) close(g_hdl_fd[hi]);
+            else if (g_hdl_kind[hi] == HK_MEM_STREAM) { free(g_hdl_mem[hi].data); g_hdl_mem[hi].data = NULL; }
+            else if (g_hdl_kind[hi] == HK_MEM_BORROWED) {
+                hm2_mutex_lock(&g_handle_cs);
+                int cs = g_hdl_mem[hi].cache_slot;
+                if (cs >= 0 && cs < ZIP_CACHE_SLOTS && g_zip_cache[cs].refcnt > 0) g_zip_cache[cs].refcnt--;
+                hm2_mutex_unlock(&g_handle_cs);
+            } else if (g_hdl_kind[hi] == HK_FIND_FILE && g_hdl_find[hi].dir) {
+                hm2_dir_close(g_hdl_find[hi].dir);
+                g_hdl_find[hi].dir = NULL;
+            }
+            free_handle_idx(hi);
+        }
+        stdcall_ret(c, 1, 1); return;
+    }
+    if (strcmp(fn, "FindFirstFileA") == 0) {
+        const char *pat = (const char *)(c->mem_base + arg32(c,0));
+        uint32_t fd32 = arg32(c,1);
+        char rel[HM2_MAX_PATH];
+        normalize_rel_path(c, pat, rel);
+        char dir_rel[HM2_MAX_PATH] = {0}, file_pat[128] = "*";
+        char *sl = strrchr(rel, '/');
+        if (sl) {
+            size_t dlen = (size_t)(sl - rel);
+            if (dlen < sizeof(dir_rel)) { memcpy(dir_rel, rel, dlen); dir_rel[dlen] = '\0'; }
+            snprintf(file_pat, sizeof(file_pat), "%s", sl + 1);
+        } else {
+            snprintf(file_pat, sizeof(file_pat), "%s", rel[0] ? rel : "*");
+        }
+        char search_dir[HM2_MAX_PATH];
+        Hm2Dir *d = NULL;
+        Hm2DirEntry ent;
+        bool found = false;
+        if (hm2_resolve_path_ci(c->cfg->userdata_dir, dir_rel, search_dir, sizeof(search_dir))) {
+            d = hm2_dir_open(search_dir);
+            if (d) {
+                while (hm2_dir_next(d, &ent)) {
+                    if (hm2_wildcard_match_ci(file_pat, ent.name)) { found = true; break; }
+                }
+                if (!found) { hm2_dir_close(d); d = NULL; }
+            }
+        }
+        if (!found && hm2_resolve_path_ci(c->cfg->game_dir, dir_rel, search_dir, sizeof(search_dir))) {
+            d = hm2_dir_open(search_dir);
+            if (d) {
+                while (hm2_dir_next(d, &ent)) {
+                    if (hm2_wildcard_match_ci(file_pat, ent.name)) { found = true; break; }
+                }
+                if (!found) { hm2_dir_close(d); d = NULL; }
+            }
+        }
+        if (!found) { g_last_error = 2u; stdcall_ret(c, 2, 0xFFFFFFFFu); return; }
+        if (fd32) fill_win32_find_data(c->mem_base + fd32, &ent);
+        hm2_mutex_lock(&g_handle_cs);
+        uint32_t hid = 0xFFFFFFFFu;
+        if (g_hdl_free_top > 0) {
+            int idx = g_hdl_free_stack[--g_hdl_free_top];
+            g_hdl_kind[idx]     = HK_FIND_FILE;
+            g_hdl_find[idx].dir = d;
+            snprintf(g_hdl_find[idx].pattern, sizeof(g_hdl_find[idx].pattern), "%s", file_pat);
+            hid = (uint32_t)(0x1000 + idx);
+        } else {
+            hm2_dir_close(d);
+        }
+        hm2_mutex_unlock(&g_handle_cs);
+        stdcall_ret(c, 2, hid); return;
+    }
+    if (strcmp(fn, "FindNextFileA") == 0) {
+        int hi = lookup_handle_idx(arg32(c,0));
+        uint32_t fd32 = arg32(c,1);
+        if (hi < 0 || g_hdl_kind[hi] != HK_FIND_FILE || !g_hdl_find[hi].dir) { stdcall_ret(c, 2, 0); return; }
+        Hm2DirEntry ent;
+        while (hm2_dir_next(g_hdl_find[hi].dir, &ent)) {
+            if (hm2_wildcard_match_ci(g_hdl_find[hi].pattern, ent.name)) {
+                if (fd32) fill_win32_find_data(c->mem_base + fd32, &ent);
+                stdcall_ret(c, 2, 1u); return;
+            }
+        }
+        stdcall_ret(c, 2, 0u); return;
+    }
+    if (strcmp(fn, "FindClose") == 0) {
+        int hi = lookup_handle_idx(arg32(c,0));
+        if (hi >= 0) {
+            if (g_hdl_kind[hi] == HK_FIND_FILE && g_hdl_find[hi].dir) {
+                hm2_dir_close(g_hdl_find[hi].dir);
+                g_hdl_find[hi].dir = NULL;
+            }
+            free_handle_idx(hi);
+        }
+        stdcall_ret(c, 1, 1); return;
+    }
+    if (strcmp(fn, "GetCurrentDirectoryA") == 0) {
+        uint32_t cap = arg32(c,0), buf = arg32(c,1);
+        const char *fake = "C:\\hm2\\game_files";
+        size_t l = strlen(fake);
+        if (buf && cap > l) memcpy(c->mem_base + buf, fake, l + 1);
+        stdcall_ret(c, 2, (uint32_t)l); return;
+    }
+    if (strcmp(fn, "SetCurrentDirectoryA") == 0) { stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "CreateDirectoryA") == 0) {
+        char ud[HM2_MAX_PATH];
+        make_userdata_path(c, (const char *)(c->mem_base + arg32(c,0)), ud);
+        stdcall_ret(c, 2, hm2_mkdir_p(ud) ? 1u : 0u); return;
+    }
+    if (strcmp(fn, "RemoveDirectoryA") == 0) {
+        char ud[HM2_MAX_PATH];
+        make_userdata_path(c, (const char *)(c->mem_base + arg32(c,0)), ud);
+        stdcall_ret(c, 1, (rmdir(ud) == 0) ? 1u : 0u); return;
+    }
+    if (strcmp(fn, "DeleteFileA") == 0) {
+        char ud[HM2_MAX_PATH];
+        make_userdata_path(c, (const char *)(c->mem_base + arg32(c,0)), ud);
+        stdcall_ret(c, 1, (unlink(ud) == 0) ? 1u : 0u); return;
+    }
+    if (strcmp(fn, "MoveFileA") == 0) {
+        char src_ud[HM2_MAX_PATH], dst_ud[HM2_MAX_PATH];
+        make_userdata_path(c, (const char *)(c->mem_base + arg32(c,0)), src_ud);
+        make_userdata_path(c, (const char *)(c->mem_base + arg32(c,1)), dst_ud);
+        ensure_parent_dirs_posix(dst_ud);
+        stdcall_ret(c, 2, (rename(src_ud, dst_ud) == 0) ? 1u : 0u); return;
+    }
+    if (strcmp(fn, "CopyFileA") == 0) {
+        const char *gsrc = (const char *)(c->mem_base + arg32(c,0));
+        const char *gdst = (const char *)(c->mem_base + arg32(c,1));
+        char src_rel[HM2_MAX_PATH], src_path[HM2_MAX_PATH], dst_ud[HM2_MAX_PATH];
+        normalize_rel_path(c, gsrc, src_rel);
+        make_userdata_path(c, gsrc, src_path);
+        if (!hm2_path_exists(src_path) && !hm2_vfs_resolve_read(c->vfs, src_rel, src_path, NULL)) {
+            g_last_error = 2u; stdcall_ret(c, 3, 0u); return;
+        }
+        make_userdata_path(c, gdst, dst_ud);
+        ensure_parent_dirs_posix(dst_ud);
+        FILE *fs = fopen(src_path, "rb");
+        FILE *fd = fs ? fopen(dst_ud, "wb") : NULL;
+        bool ok = false;
+        if (fs && fd) {
+            uint8_t buf[8192]; size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), fs)) > 0) fwrite(buf, 1, n, fd);
+            ok = true;
+        }
+        if (fs) fclose(fs);
+        if (fd) fclose(fd);
+        stdcall_ret(c, 3, ok ? 1u : 0u); return;
+    }
+    if (strcmp(fn, "GetFileAttributesA") == 0) {
+        const char *gp = (const char *)(c->mem_base + arg32(c,0));
+        char rel[HM2_MAX_PATH], path[HM2_MAX_PATH];
+        normalize_rel_path(c, gp, rel);
+        if (hm2_stricmp(rel, "Hitman2.ini") == 0 || hm2_stricmp(rel, "main.ini") == 0) {
+            stdcall_ret(c, 1, 0x80u); return;
+        }
+        make_userdata_path(c, gp, path);
+        if (!hm2_path_exists(path) && !hm2_vfs_resolve_read(c->vfs, rel, path, NULL)) {
+            g_last_error = 2u; stdcall_ret(c, 1, 0xFFFFFFFFu); return;
+        }
+        stdcall_ret(c, 1, hm2_path_is_dir(path) ? 0x10u : 0x80u); return;
+    }
+    if (strcmp(fn, "SetFileAttributesA") == 0) { stdcall_ret(c, 2, 1u); return; }
+    if (strcmp(fn, "GetDiskFreeSpaceExA") == 0) {
+        if (arg32(c,1)) hm2_w64(c, arg32(c,1), 10ULL * 1024 * 1024 * 1024);
+        if (arg32(c,2)) hm2_w64(c, arg32(c,2), 100ULL * 1024 * 1024 * 1024);
+        if (arg32(c,3)) hm2_w64(c, arg32(c,3), 10ULL * 1024 * 1024 * 1024);
+        stdcall_ret(c, 4, 1); return;
+    }
+
+    /* Timers & Sync */
+    if (strcmp(fn, "QueryPerformanceFrequency") == 0) { if (arg32(c,0)) hm2_w64(c, arg32(c,0), 10000000ULL); stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "GetSystemTime") == 0 || strcmp(fn, "GetLocalTime") == 0) {
+        uint32_t st32 = arg32(c,0);
+        if (st32) {
+            time_t t = time(NULL); struct tm *tmv = gmtime(&t);
+            hm2_w16(c, st32+0, (uint16_t)(tmv->tm_year + 1900));
+            hm2_w16(c, st32+2, (uint16_t)(tmv->tm_mon + 1));
+            hm2_w16(c, st32+4, (uint16_t)tmv->tm_wday);
+            hm2_w16(c, st32+6, (uint16_t)tmv->tm_mday);
+            hm2_w16(c, st32+8, (uint16_t)tmv->tm_hour);
+            hm2_w16(c, st32+10, (uint16_t)tmv->tm_min);
+            hm2_w16(c, st32+12, (uint16_t)tmv->tm_sec);
+            hm2_w16(c, st32+14, 0);
+        }
+        stdcall_ret(c, 1, 0); return;
+    }
+    if (strcmp(fn, "GetSystemTimeAsFileTime") == 0) {
+        if (arg32(c,0)) {
+            uint64_t ft = 132000000000000000ULL + (uint64_t)(emscripten_get_now() * 10000.0);
+            hm2_w64(c, arg32(c,0), ft);
+        }
+        stdcall_ret(c, 1, 0); return;
+    }
+    if (strcmp(fn, "FileTimeToLocalFileTime") == 0 || strcmp(fn, "FileTimeToSystemTime") == 0) { stdcall_ret(c, 2, 1); return; }
+    if (strcmp(fn, "FileTimeToDosDateTime") == 0 || strcmp(fn, "DosDateTimeToFileTime") == 0) { stdcall_ret(c, 3, 1); return; }
+    if (strcmp(fn, "GetTimeZoneInformation") == 0) { if (arg32(c,0)) memset(c->mem_base + arg32(c,0), 0, 172); stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "InitializeCriticalSection") == 0) { (void)get_or_init_cs(arg32(c,0)); stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "DeleteCriticalSection") == 0)     { stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "CreateEventA") == 0)  { stdcall_ret(c, 4, alloc_event_handle(arg32(c,1) != 0, arg32(c,2) != 0)); return; }
+    if (strcmp(fn, "SetEvent") == 0) {
+        signal_event_handle(arg32(c, 0));
+        stdcall_ret(c, 1, 1);
+        if (c == g_main_cpu) step_coop_threads();
+        return;
+    }
+    if (strcmp(fn, "ResetEvent") == 0) {
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_lock(&g_ev_mtx);
+#endif
+        int hi = lookup_handle_idx(arg32(c, 0));
+        if (hi >= 0) g_hdl_event_sig[hi] = false;
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_unlock(&g_ev_mtx);
+#endif
+        stdcall_ret(c, 1, 1); return;
+    }
+    if (strcmp(fn, "CreateMutexA") == 0)  { stdcall_ret(c, 3, alloc_event_handle(false, true)); return; }
+    if (strcmp(fn, "WaitForMultipleObjects") == 0) {
+        if (c == g_main_cpu) hm2_webaudio_pump();
+        uint32_t cnt = arg32(c, 0), arr = arg32(c, 1), ms = arg32(c, 3);
+#if HM2_HAVE_PTHREADS
+        uint32_t res = 0x102u;
+        if (cnt > 0 && cnt <= 64 && arr) {
+            uint32_t hdls[64];
+            for (uint32_t i = 0; i < cnt; ++i) hdls[i] = hm2_r32(c, arr + i * 4u);
+            struct timespec deadline;
+            bool infinite = (ms == 0xFFFFFFFFu);
+            if (!infinite && ms > 0) {
+                clock_gettime(CLOCK_REALTIME, &deadline);
+                deadline.tv_sec  += (time_t)(ms / 1000u);
+                deadline.tv_nsec += (long)((ms % 1000u) * 1000000u);
+                if (deadline.tv_nsec >= 1000000000L) {
+                    deadline.tv_sec  += 1;
+                    deadline.tv_nsec -= 1000000000L;
+                }
+            }
+            pthread_mutex_lock(&g_ev_mtx);
+            for (;;) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    int hi = lookup_handle_idx(hdls[i]);
+                    if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT && g_hdl_event_sig[hi]) {
+                        if (!g_hdl_event_manual[hi]) g_hdl_event_sig[hi] = false;
+                        res = i;
+                        break;
+                    }
+                }
+                if (res != 0x102u || ms == 0 || g_bridge_shutting_down) break;
+                if (infinite) {
+                    struct timespec step_ts;
+                    clock_gettime(CLOCK_REALTIME, &step_ts);
+                    step_ts.tv_nsec += 50000000L;
+                    if (step_ts.tv_nsec >= 1000000000L) {
+                        step_ts.tv_sec  += 1;
+                        step_ts.tv_nsec -= 1000000000L;
+                    }
+                    pthread_cond_timedwait(&g_ev_cv, &g_ev_mtx, &step_ts);
+                } else {
+                    int rc = pthread_cond_timedwait(&g_ev_cv, &g_ev_mtx, &deadline);
+                    if (rc == ETIMEDOUT) {
+                        for (uint32_t i = 0; i < cnt; ++i) {
+                            int hi = lookup_handle_idx(hdls[i]);
+                            if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT && g_hdl_event_sig[hi]) {
+                                if (!g_hdl_event_manual[hi]) g_hdl_event_sig[hi] = false;
+                                res = i;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_ev_mtx);
+        } else {
+            res = 0u;
+        }
+        stdcall_ret(c, 4, res);
+        return;
+#else
+        if (c == g_main_cpu) step_coop_threads();
+        uint32_t res = 0x102u;
+        CoopThread *wt = (c != g_main_cpu) ? find_coop_by_cpu(c) : NULL;
+        if (cnt > 0 && cnt <= 64 && arr) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                int hi = lookup_handle_idx(hm2_r32(c, arr + i * 4u));
+                if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT && g_hdl_event_sig[hi]) {
+                    if (!g_hdl_event_manual[hi]) g_hdl_event_sig[hi] = false;
+                    res = i;
+                    break;
+                }
+            }
+        } else {
+            res = 0u;
+        }
+        if (res != 0x102u) {
+            if (wt) { wt->in_timed_wait = false; wt->wait_until_ms = 0.0; }
+        } else if (wt && ms > 0) {
+            if (ms == 0xFFFFFFFFu) {
+                c->halted = true;
+                return;
+            }
+            double now_ms = emscripten_get_now();
+            if (!wt->in_timed_wait) {
+                wt->in_timed_wait = true;
+                wt->wait_until_ms = now_ms + (double)ms;
+                c->halted = true;
+                return;
+            }
+            if (now_ms < wt->wait_until_ms) {
+                c->halted = true;
+                return;
+            }
+            wt->in_timed_wait = false;
+            wt->wait_until_ms = 0.0;
+        }
+        stdcall_ret(c, 4, res);
+        return;
+#endif
+    }
+    if (strcmp(fn, "CreateThread") == 0) {
+        uint32_t start_va = arg32(c, 2), param32 = arg32(c, 3), flags = arg32(c, 4), ptid = arg32(c, 5);
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_lock(&g_ev_mtx);
+#endif
+        int slot = -1;
+        for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+            if (!g_coop_threads[i].used || g_coop_threads[i].finished) { slot = i; break; }
+        }
+        if (slot < 0) {
+#if HM2_HAVE_PTHREADS
+            pthread_mutex_unlock(&g_ev_mtx);
+#endif
+            g_last_error = 164u; stdcall_ret(c, 6, 0u); return;
+        }
+        CoopThread *t = &g_coop_threads[slot];
+        memset(t, 0, sizeof(*t));
+        memset(g_tls_values[slot + 1], 0, sizeof(g_tls_values[slot + 1]));
+        t->used     = true;
+        t->active   = ((flags & 4u /* CREATE_SUSPENDED */) == 0);
+        t->finished = false;
+#if HM2_HAVE_PTHREADS
+        t->suspended  = ((flags & 4u) != 0);
+        t->terminated = false;
+#endif
+        t->handle   = alloc_event_handle(true, false);
+        uint32_t tid      = (uint32_t)(0x100 + slot);
+        uint32_t teb_va   = HM2_TEB32_VA + (uint32_t)(slot + 1) * 0x1000u;
+        uint32_t stk_base = HM2_WORKER_STACK_BASE + (uint32_t)slot * 0x80000u;
+        uint32_t stk_top  = stk_base + 0x80000u - 64u;
+        t->cpu.mem_base   = c->mem_base;
+        t->cpu.teb32_va   = teb_va;
+        t->cpu.thread_id  = (int)tid;
+        t->cpu.vfs        = c->vfs;
+        t->cpu.cfg        = c->cfg;
+        t->cpu.i18n       = c->i18n;
+        t->cpu.fpu_cw     = 0x037Fu;
+        memset(c->mem_base + teb_va, 0, 0x1000u);
+        hm2_w32(c, teb_va + 0x00, 0xFFFFFFFFu);
+        hm2_w32(c, teb_va + 0x04, stk_base + 0x80000u);
+        hm2_w32(c, teb_va + 0x08, stk_base);
+        hm2_w32(c, teb_va + 0x18, teb_va);
+        hm2_w32(c, teb_va + 0x24, tid);
+        t->cpu.esp = stk_top;
+        t->cpu.ebp = stk_top;
+        hm2_push32(&t->cpu, param32);
+        hm2_push32(&t->cpu, g_coop_exit_va);
+        t->cpu.eip = start_va;
+        uint32_t ret_hdl = t->handle;
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_unlock(&g_ev_mtx);
+        if (pthread_create(&t->pt, NULL, worker_pthread_entry, t) == 0) {
+            pthread_detach(t->pt);
+        } else {
+            pthread_mutex_lock(&g_ev_mtx);
+            t->finished = true;
+            t->active   = false;
+            pthread_mutex_unlock(&g_ev_mtx);
+        }
+#endif
+        if (ptid) hm2_w32(c, ptid, tid);
+        stdcall_ret(c, 6, ret_hdl);
+#if !HM2_HAVE_PTHREADS
+        /* Give newly created thread an initial quantum immediately if not suspended */
+        if (t->active && c == g_main_cpu) step_coop_threads();
+#endif
+        return;
+    }
+    if (strcmp(fn, "ResumeThread") == 0) {
+        uint32_t h = arg32(c, 0);
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_lock(&g_ev_mtx);
+#endif
+        for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+            if (g_coop_threads[i].used && g_coop_threads[i].handle == h) {
+                g_coop_threads[i].active = true;
+#if HM2_HAVE_PTHREADS
+                g_coop_threads[i].suspended = false;
+                pthread_cond_broadcast(&g_ev_cv);
+#endif
+                break;
+            }
+        }
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_unlock(&g_ev_mtx);
+#endif
+        stdcall_ret(c, 1, 1u);
+        if (c == g_main_cpu) step_coop_threads();
+        return;
+    }
+    if (strcmp(fn, "SuspendThread") == 0) {
+        uint32_t h = arg32(c, 0);
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_lock(&g_ev_mtx);
+#endif
+        for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+            if (g_coop_threads[i].used && g_coop_threads[i].handle == h) {
+                g_coop_threads[i].active = false;
+#if HM2_HAVE_PTHREADS
+                g_coop_threads[i].suspended = true;
+#endif
+                break;
+            }
+        }
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_unlock(&g_ev_mtx);
+#endif
+        stdcall_ret(c, 1, 0u); return;
+    }
+    if (strcmp(fn, "TerminateThread") == 0) {
+        uint32_t h = arg32(c, 0);
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_lock(&g_ev_mtx);
+#endif
+        for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+            if (g_coop_threads[i].used && g_coop_threads[i].handle == h) {
+                g_coop_threads[i].finished = true;
+                g_coop_threads[i].active   = false;
+#if HM2_HAVE_PTHREADS
+                g_coop_threads[i].terminated = true;
+                g_coop_threads[i].cpu.halted = true;
+                pthread_cond_broadcast(&g_ev_cv);
+#endif
+                int hi = lookup_handle_idx(h);
+                if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT) g_hdl_event_sig[hi] = true;
+                break;
+            }
+        }
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_unlock(&g_ev_mtx);
+#endif
+        stdcall_ret(c, 2, 1u); return;
+    }
+    if (strcmp(fn, "GetExitCodeThread") == 0) {
+        uint32_t h = arg32(c, 0), pcode = arg32(c, 1);
+        uint32_t code = 0u;
+        for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+            if (g_coop_threads[i].used && g_coop_threads[i].handle == h) {
+                code = g_coop_threads[i].finished ? 0u : 259u /* STILL_ACTIVE */;
+                break;
+            }
+        }
+        if (pcode) hm2_w32(c, pcode, code);
+        stdcall_ret(c, 2, 1u); return;
+    }
+    if (strcmp(fn, "ExitThread") == 0 || strcmp(fn, "_CoopThreadExit") == 0) {
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_lock(&g_ev_mtx);
+#endif
+        for (int i = 0; i < MAX_COOP_THREADS; ++i) {
+            if (&g_coop_threads[i].cpu == c) {
+                g_coop_threads[i].finished = true;
+                g_coop_threads[i].active   = false;
+                int hi = lookup_handle_idx(g_coop_threads[i].handle);
+                if (hi >= 0 && g_hdl_kind[hi] == HK_EVENT) {
+                    g_hdl_event_sig[hi] = true;
+#if HM2_HAVE_PTHREADS
+                    pthread_cond_broadcast(&g_ev_cv);
+#endif
+                }
+                break;
+            }
+        }
+#if HM2_HAVE_PTHREADS
+        pthread_mutex_unlock(&g_ev_mtx);
+#endif
+        c->halted = true;
+        return;
+    }
+    if (strcmp(fn, "GetCurrentProcess") == 0) { stdcall_ret(c, 0, 0x7FFFFFFFu); return; }
+    if (strcmp(fn, "GetCurrentThread") == 0)  { stdcall_ret(c, 0, 0x7FFFFFFEu); return; }
+    if (strcmp(fn, "GetCurrentThreadId") == 0){ stdcall_ret(c, 0, c->thread_id ? (uint32_t)c->thread_id : 1u); return; }
+    if (strcmp(fn, "SetLastError") == 0)      { g_last_error = arg32(c, 0); stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "TlsAlloc") == 0) {
+        uint32_t idx = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < MAX_TLS_SLOTS; ++i) {
+            if (!g_tls_used[i]) {
+                g_tls_used[i] = true;
+                for (int ti = 0; ti <= MAX_COOP_THREADS; ++ti) g_tls_values[ti][i] = 0u;
+                idx = i;
+                break;
+            }
+        }
+        stdcall_ret(c, 0, idx); return;
+    }
+    if (strcmp(fn, "TlsGetValue") == 0) {
+        uint32_t idx = arg32(c, 0);
+        g_last_error = 0u;
+        uint32_t val = (idx < MAX_TLS_SLOTS) ? g_tls_values[get_tls_thread_idx(c)][idx] : 0u;
+        stdcall_ret(c, 1, val); return;
+    }
+    if (strcmp(fn, "TlsSetValue") == 0) {
+        uint32_t idx = arg32(c, 0), val = arg32(c, 1);
+        if (idx < MAX_TLS_SLOTS) {
+            g_tls_values[get_tls_thread_idx(c)][idx] = val;
+            stdcall_ret(c, 2, 1u); return;
+        }
+        stdcall_ret(c, 2, 0u); return;
+    }
+    if (strcmp(fn, "TlsFree") == 0) {
+        uint32_t idx = arg32(c, 0);
+        if (idx < MAX_TLS_SLOTS) g_tls_used[idx] = false;
+        stdcall_ret(c, 1, 1u); return;
+    }
+    if (strcmp(fn, "InterlockedIncrement") == 0) {
+        uint32_t va = arg32(c, 0);
+        uint32_t nv = va ? __atomic_add_fetch((uint32_t *)(c->mem_base + va), 1u, __ATOMIC_SEQ_CST) : 1u;
+        stdcall_ret(c, 1, nv); return;
+    }
+    if (strcmp(fn, "InterlockedDecrement") == 0) {
+        uint32_t va = arg32(c, 0);
+        uint32_t nv = va ? __atomic_sub_fetch((uint32_t *)(c->mem_base + va), 1u, __ATOMIC_SEQ_CST) : 0u;
+        stdcall_ret(c, 1, nv); return;
+    }
+    if (strcmp(fn, "InterlockedExchange") == 0) {
+        uint32_t va = arg32(c, 0), nv = arg32(c, 1);
+        uint32_t ov = va ? __atomic_exchange_n((uint32_t *)(c->mem_base + va), nv, __ATOMIC_SEQ_CST) : 0u;
+        stdcall_ret(c, 2, ov); return;
+    }
+    if (strcmp(fn, "SetThreadPriority") == 0 || strcmp(fn, "SetThreadPriorityBoost") == 0) { stdcall_ret(c, 2, 1); return; }
+    if (strcmp(fn, "DisableThreadLibraryCalls") == 0) { stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "FormatMessageA") == 0) { stdcall_ret(c, 7, 0); return; }
+    if (strcmp(fn, "OutputDebugStringA") == 0 || strcmp(fn, "SetUnhandledExceptionFilter") == 0) { stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "UnhandledExceptionFilter") == 0) { stdcall_ret(c, 1, 1); return; }
+    if (strcmp(fn, "SetConsoleCtrlHandler") == 0) { stdcall_ret(c, 2, 1); return; }
+    if (strcmp(fn, "RtlUnwind") == 0) { stdcall_ret(c, 4, 0); return; }
+    if (strcmp(fn, "ReadProcessMemory") == 0) {
+        uint32_t src = arg32(c,1), dst = arg32(c,2), sz = arg32(c,3), prd = arg32(c,4);
+        if (src && dst && sz) memcpy(c->mem_base + dst, c->mem_base + src, sz);
+        if (prd) hm2_w32(c, prd, sz);
+        stdcall_ret(c, 5, 1); return;
+    }
+    if (strcmp(fn, "GlobalAddAtomA") == 0)     { stdcall_ret(c, 1, atom_add((const char *)(c->mem_base + arg32(c,0)))); return; }
+    if (strcmp(fn, "GlobalDeleteAtom") == 0)   { stdcall_ret(c, 1, atom_del((uint16_t)arg32(c,0))); return; }
+    if (strcmp(fn, "GlobalGetAtomNameA") == 0) { stdcall_ret(c, 3, (uint32_t)atom_get((uint16_t)arg32(c,0), (char *)(c->mem_base + arg32(c,1)), (int)arg32(c,2))); return; }
+    if (strcmp(fn, "ExitProcess") == 0)      { c->exit_code = (int)arg32(c,0); c->halted = true; stdcall_ret(c, 1, 0); return; }
+    if (strcmp(fn, "TerminateProcess") == 0) { c->exit_code = (int)arg32(c,1); c->halted = true; stdcall_ret(c, 2, 1); return; }
+
+    fprintf(stderr, "[HM2 WASM] Unhandled thunk: %s (ret=0x%08X arg0=0x%08X arg1=0x%08X arg2=0x%08X arg3=0x%08X)\n",
+            thunk_name, hm2_r32(c, c->esp), arg32(c,0), arg32(c,1), arg32(c,2), arg32(c,3));
+    trace_dump();
+    c->halted = true;
+}
+
+#endif /* __linux__ && !__EMSCRIPTEN__ */

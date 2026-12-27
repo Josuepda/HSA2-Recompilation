@@ -1,0 +1,60 @@
+name: Publish Platform Release
+
+on:
+  push:
+    tags:
+      - "android-v*"
+      - "windows-v*"
+      - "linux-v*"
+      - "webassembly-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clean up legacy combined v1.0.0 release if present
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v1.0.0 --yes --cleanup-tag 2>/dev/null || true
+
+      - name: Create platform-specific GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in
+            android-v*)
+              TITLE="HSA2 Android ARM64 (${TAG#android-})"
+              FILE="packages/android/HSA2-Android-ARM64-release.apk"
+              NOTES="Pacote oficial **Android ARM64 (APK)** do *Hitman 2: Silent Assassin — Open-Source C11 Recompilation* (desenvolvido com **Google Antigravity** e IA — modelos **Neon**, **Argon** e **Carbon**)."
+              ;;
+            windows-v*)
+              TITLE="HSA2 Windows x64 (${TAG#windows-})"
+              FILE="packages/windows/HSA2_Windows_OpenSource.zip"
+              NOTES="Pacote oficial **Windows x64 (ZIP)** do *Hitman 2: Silent Assassin — Open-Source C11 Recompilation* com suporte a controles Xbox, PlayStation e Genéricos (desenvolvido com **Google Antigravity** e IA — modelos **Neon**, **Argon** e **Carbon**)."
+              ;;
+            linux-v*)
+              TITLE="HSA2 Linux x86_64 (${TAG#linux-})"
+              FILE="packages/linux/HSA2_Linux_OpenSource.zip"
+              NOTES="Pacote oficial **Linux x86_64 (ZIP)** do *Hitman 2: Silent Assassin — Open-Source C11 Recompilation* com Launcher GTK3 e suporte a controles Xbox, PlayStation e Genéricos (desenvolvido com **Google Antigravity** e IA — modelos **Neon**, **Argon** e **Carbon**)."
+              ;;
+            webassembly-v*)
+              TITLE="HSA2 WebAssembly (${TAG#webassembly-})"
+              FILE="packages/webassembly/HSA2_WebAssembly_OpenSource.zip"
+              NOTES="Pacote oficial **WebAssembly / WebGL 2.0 (ZIP)** do *Hitman 2: Silent Assassin — Open-Source C11 Recompilation* com Launcher Web e suporte a controles Xbox, PlayStation e Genéricos (desenvolvido com **Google Antigravity** e IA — modelos **Neon**, **Argon** e **Carbon**)."
+              ;;
+            *)
+              echo "Unsupported tag: $TAG"
+              exit 1
+              ;;
+          esac
+
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" "$FILE" --title "$TITLE" --notes "$NOTES"
