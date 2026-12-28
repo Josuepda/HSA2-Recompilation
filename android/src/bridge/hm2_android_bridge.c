@@ -432,13 +432,16 @@ typedef enum AndroidInputKind {
     AIN_RESIZE = 5,
     AIN_QUIT = 6,
     AIN_TOUCH_MOUSE = 7,
-    AIN_MOUSE_WHEEL = 8
+    AIN_MOUSE_WHEEL = 8,
+    AIN_SURFACE_DESTROYED = 9,
+    AIN_SURFACE_CREATED = 10
 } AndroidInputKind;
 
 typedef struct AndroidInputEv {
     AndroidInputKind kind;
     int32_t          a;
     int32_t          b;
+    void            *ptr;
 } AndroidInputEv;
 
 #define ANDROID_IN_CAP 256
@@ -446,8 +449,9 @@ static AndroidInputEv g_ain_ring[ANDROID_IN_CAP];
 static int            g_ain_head = 0, g_ain_tail = 0;
 static Hm2Mutex       g_ain_mtx;
 static bool           g_ain_mtx_ready = false;
+static volatile bool  g_surf_destroy_ack = false;
 
-static void push_android_ev(AndroidInputKind k, int32_t a, int32_t b) {
+static void push_android_ev_ptr(AndroidInputKind k, int32_t a, int32_t b, void *ptr) {
     if (!g_ain_mtx_ready) return;
     hm2_mutex_lock(&g_ain_mtx);
     int nxt = (g_ain_head + 1) % ANDROID_IN_CAP;
@@ -455,9 +459,14 @@ static void push_android_ev(AndroidInputKind k, int32_t a, int32_t b) {
         g_ain_ring[g_ain_head].kind = k;
         g_ain_ring[g_ain_head].a    = a;
         g_ain_ring[g_ain_head].b    = b;
+        g_ain_ring[g_ain_head].ptr  = ptr;
         g_ain_head = nxt;
     }
     hm2_mutex_unlock(&g_ain_mtx);
+}
+
+static void push_android_ev(AndroidInputKind k, int32_t a, int32_t b) {
+    push_android_ev_ptr(k, a, b, NULL);
 }
 
 void hm2_android_push_key(uint8_t dik_code, bool down) { push_android_ev(AIN_KEY, dik_code, down ? 1 : 0); }
@@ -467,6 +476,15 @@ void hm2_android_push_touch_mouse(int32_t x, int32_t y) { push_android_ev(AIN_TO
 void hm2_android_push_mouse_button(int button_idx, bool down) { push_android_ev(AIN_MOUSE_BTN, button_idx, down ? 1 : 0); }
 void hm2_android_push_mouse_wheel(int32_t dz) { push_android_ev(AIN_MOUSE_WHEEL, dz, 0); }
 void hm2_android_push_resize(int width, int height) { push_android_ev(AIN_RESIZE, width, height); }
+void hm2_android_push_surface_destroyed(void) {
+    g_surf_destroy_ack = false;
+    push_android_ev(AIN_SURFACE_DESTROYED, 0, 0);
+    /* Wait briefly for render thread to finish vkDeviceWaitIdle + destroy VkSwapchainKHR/VkSurfaceKHR */
+    for (int i = 0; i < 40 && !g_surf_destroy_ack; ++i) hm2_sleep_ms(10);
+}
+void hm2_android_push_surface_created(void *native_window, int width, int height) {
+    push_android_ev_ptr(AIN_SURFACE_CREATED, width, height, native_window);
+}
 void hm2_android_request_quit(void) { push_android_ev(AIN_QUIT, 0, 0); }
 
 bool hm2_android_is_scope_active(void) {
@@ -499,6 +517,13 @@ static void pump_js_input(void) {
                         hm2_gl1_set_aspect(g_main_cpu->cfg->aspect_mode, g_fb_w, g_fb_h);
                     }
                 }
+                break;
+            case AIN_SURFACE_DESTROYED:
+                hm2_mobile_gpu_on_surface_destroyed();
+                g_surf_destroy_ack = true;
+                break;
+            case AIN_SURFACE_CREATED:
+                hm2_mobile_gpu_on_surface_created(ev.ptr, ev.a, ev.b);
                 break;
             case AIN_KEY:
                 if (ev.a > 0 && ev.a < 256) push_dik_event((uint8_t)ev.a, ev.b != 0);

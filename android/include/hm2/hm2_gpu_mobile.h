@@ -107,6 +107,8 @@ typedef struct Hm2GpuBackend {
     bool (*init)(void *native_window, int fb_w, int fb_h, const char *cache_dir);
     void (*shutdown)(void);
     void (*resize)(int fb_w, int fb_h);
+    void (*on_surface_destroyed)(void);
+    bool (*on_surface_created)(void *native_window, int fb_w, int fb_h);
     void (*set_render_scale)(float scale);
     void (*clear)(uint32_t mask, float r, float g, float b, float a, const Hm2GpuPipelineState *pipe);
     void (*create_tex)(uint32_t id);
@@ -123,6 +125,8 @@ typedef struct Hm2GpuBackend {
 
 /* Native Mobile Platform Hooks (called from Android JNI / Bridge before hm2_gl1_init) */
 void hm2_mobile_gpu_configure(void *native_window, Hm2RenderApi preferred_api, const char *cache_dir);
+void hm2_mobile_gpu_on_surface_destroyed(void);
+void hm2_mobile_gpu_on_surface_created(void *native_window, int fb_w, int fb_h);
 Hm2RenderApi hm2_mobile_gpu_get_active_api(void);
 void hm2_mobile_gpu_set_render_scale(float scale);
 uint64_t hm2_mobile_gpu_get_vram_bytes(void);

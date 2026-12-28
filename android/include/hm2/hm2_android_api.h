@@ -33,6 +33,8 @@ void hm2_android_push_touch_mouse(int32_t x, int32_t y); /* Direct touchscreen-t
 void hm2_android_push_mouse_button(int button_idx, bool down); /* 0=LMB, 1=RMB, 2=MMB */
 void hm2_android_push_mouse_wheel(int32_t dz); /* Standard Windows mouse wheel delta (e.g. +120 / -120) */
 void hm2_android_push_resize(int width, int height);
+void hm2_android_push_surface_destroyed(void);
+void hm2_android_push_surface_created(void *native_window, int width, int height);
 void hm2_android_request_quit(void);
 
 /* Telemetry & conditional UI state snapshots for Android HUD */

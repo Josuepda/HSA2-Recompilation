@@ -28,6 +28,8 @@ public final class NativeBridge {
 
     public static native void nativeStop();
     public static native void nativeResize(int width, int height);
+    public static native void nativeSurfaceDestroyed();
+    public static native void nativeSurfaceCreated(Surface surface, int width, int height);
     public static native void nativeOnTrimMemory(int level);
 
     /* DirectInput8 DIK scancodes + Mouse/Touchscreen injection */

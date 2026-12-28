@@ -2093,6 +2093,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         surfaceReady = true;
         if (gameStage.getVisibility() == View.VISIBLE && !gameStarted) {
             launchNativeOnSurface();
+        } else if (gameStarted) {
+            /* APP_CMD_INIT_WINDOW equivalent: recreate VkSurfaceKHR + VkSwapchainKHR cleanly! */
+            NativeBridge.nativeSurfaceCreated(holder.getSurface(), activeGameW, activeGameH);
         }
     }
 
@@ -2104,6 +2107,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+        if (gameStarted) {
+            /* APP_CMD_TERM_WINDOW equivalent: cleanly tear down VkSwapchainKHR + VkSurfaceKHR! */
+            NativeBridge.nativeSurfaceDestroyed();
+        }
     }
 
     @Override

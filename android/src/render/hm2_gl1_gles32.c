@@ -1109,6 +1109,8 @@ static const Hm2GpuBackend k_gles32_backend = {
     es32_init,
     es32_shutdown,
     es32_resize,
+    NULL,
+    NULL,
     es32_set_render_scale,
     es32_clear,
     es32_create_tex,

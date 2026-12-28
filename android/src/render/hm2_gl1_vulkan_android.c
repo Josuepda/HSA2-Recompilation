@@ -102,6 +102,7 @@ typedef uint64_t VkDescriptorSet;
 #define VK_FORMAT_R8G8B8A8_UNORM            37
 #define VK_FORMAT_B8G8R8A8_UNORM            44
 #define VK_FORMAT_D16_UNORM                 124
+#define VK_FORMAT_X8_D24_UNORM_PACK32       125
 #define VK_FORMAT_D32_SFLOAT                126
 #define VK_FORMAT_D24_UNORM_S8_UINT         129
 #define VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT 0x00000200u
@@ -145,6 +146,7 @@ typedef uint64_t VkDescriptorSet;
 
 #define VK_IMAGE_ASPECT_COLOR_BIT               0x01u
 #define VK_IMAGE_ASPECT_DEPTH_BIT               0x02u
+#define VK_IMAGE_ASPECT_STENCIL_BIT             0x04u
 #define VK_SAMPLE_COUNT_1_BIT                   0x01u
 #define VK_FENCE_CREATE_SIGNALED_BIT            0x01u
 #define VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT 0x02u
@@ -165,11 +167,13 @@ typedef uint64_t VkDescriptorSet;
 #define VK_SHADER_STAGE_FRAGMENT_BIT            0x10u
 #define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT       0x0001u
 #define VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT   0x0080u
+#define VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT 0x0100u
 #define VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT 0x0400u
 #define VK_PIPELINE_STAGE_TRANSFER_BIT          0x1000u
 
 #define VK_ACCESS_SHADER_READ_BIT               0x0020u
 #define VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT    0x0100u
+#define VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT 0x0400u
 #define VK_ACCESS_TRANSFER_WRITE_BIT            0x1000u
 
 #define VK_PRIMITIVE_TOPOLOGY_POINT_LIST        0
@@ -467,8 +471,9 @@ typedef struct VkPresentInfoKHR {
 
 typedef void (*PFN_vkVoidFunction)(void);
 typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
+typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 
-/* UBO matching hm2_vk_shaders_spv.h (240 bytes -> aligned to 512 bytes per draw slot) */
+/* UBO matching hm2_vk_shaders_spv.h (240 bytes -> aligned to 256 bytes per draw slot, Vulkan 1.1 max limit) */
 typedef struct Hm2VkUboData {
     float mvp[16];
     float mv[16];
@@ -479,10 +484,10 @@ typedef struct Hm2VkUboData {
 } Hm2VkUboData;
 
 #define VK_FRAMES_IN_FLIGHT 2
-#define VK_MAX_DRAWS_FRAME  8192u
-#define VK_UBO_STRIDE       512u
-#define VK_RING_VBO_VERTS   131072u
-#define VK_RING_IBO_IDX     262144u
+#define VK_MAX_DRAWS_FRAME  16384u
+#define VK_UBO_STRIDE       256u
+#define VK_RING_VBO_VERTS   262144u
+#define VK_RING_IBO_IDX     524288u
 #define VK_MAX_CACHED_PSOS  256
 
 typedef struct VkTexObj {
@@ -492,11 +497,20 @@ typedef struct VkTexObj {
     uint32_t        vk_fmt;
     uint32_t        layout;
     uint8_t         sampler_idx;
+    uint64_t        last_used_seq;
     VkImage         img;
     VkDeviceMemory  mem;
     VkImageView     view;
-    VkDescriptorSet dset[VK_FRAMES_IN_FLIGHT];
+    VkDescriptorSet dset[8]; /* Lazily allocated per sampler_idx (0 mid-frame descriptor mutations!) */
 } VkTexObj;
+
+typedef struct VkRetiredTex {
+    uint64_t        retire_seq;
+    VkImage         img;
+    VkDeviceMemory  mem;
+    VkImageView     view;
+    VkDescriptorSet dset[8];
+} VkRetiredTex;
 
 typedef struct VkPsoEntry {
     uint64_t   key;
@@ -508,11 +522,11 @@ typedef struct VkFrameCtx {
     VkCommandBuffer cmd;
     VkFence         fence;
     VkSemaphore     sem_acq;
-    VkSemaphore     sem_done;
-    VkBuffer        vbo, ibo, ubo;
-    VkDeviceMemory  vbo_mem, ibo_mem, ubo_mem;
-    uint8_t        *vbo_map, *ibo_map, *ubo_map;
+    VkBuffer        vbo, ibo;
+    VkDeviceMemory  vbo_mem, ibo_mem;
+    uint8_t        *vbo_map, *ibo_map;
     uint32_t        vbo_cur, ibo_cur, ubo_cur;
+    uint64_t        submitted_seq;
 } VkFrameCtx;
 
 static struct {
@@ -539,6 +553,7 @@ static struct {
     VkImage              swap_imgs[6];
     VkImageView          swap_views[6];
     VkFramebuffer        fbs[6];
+    VkSemaphore          sem_done[6]; /* Per-swapchain-image render-finished semaphores */
 
     /* Mali Transient Lazily-Allocated Depth Image (0 bytes DRAM!) */
     VkImage              depth_img;
@@ -558,10 +573,24 @@ static struct {
     int                  pso_count;
 
     VkFrameCtx           frames[VK_FRAMES_IN_FLIGHT];
+    VkBuffer             ubo_ring;
+    VkDeviceMemory       ubo_mem;
+    uint8_t             *ubo_map;
     uint32_t             cur_frame;
     bool                 frame_active;
+    bool                 clear_pending;
+    bool                 surface_lost;
+    bool                 swapchain_dirty;
+    int                  last_fb_w, last_fb_h;
     uint32_t             cur_img_idx;
     float                clear_col[4];
+    uint64_t             submit_seq;
+    uint64_t             completed_seq;
+
+    /* Deferred GPU resource retirement queue (prevents mid-frame / in-flight VkImage & descriptor destruction!) */
+    VkRetiredTex        *retired;
+    size_t               retired_count;
+    size_t               retired_cap;
 
     /* Staging buffer for texture uploads (freed/shrunk on trim_memory) */
     VkCommandPool        xfer_pool;
@@ -573,8 +602,9 @@ static struct {
     VkTexObj             textures[HM2_GPU_MAX_TEX];
     uint32_t             white_tex_id;
 
-    /* Function pointers */
+    /* Function pointers (loaded dynamically via dlopen("libvulkan.so") + vkGetInstanceProcAddr + vkGetDeviceProcAddr) */
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr   vkGetDeviceProcAddr;
     VkResult (*vkCreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
     void     (*vkDestroyInstance)(VkInstance, const void *);
     VkResult (*vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
@@ -663,6 +693,12 @@ static struct {
 } g_vk;
 
 #define VK_LOAD(fn) do { *(void **)(&g_vk.fn) = (void *)g_vk.vkGetInstanceProcAddr(g_vk.inst, #fn); if (!g_vk.fn) return false; } while (0)
+#define VK_DEV_LOAD(fn) do { \
+    void *_p = g_vk.vkGetDeviceProcAddr ? (void *)g_vk.vkGetDeviceProcAddr(g_vk.dev, #fn) : NULL; \
+    if (!_p) _p = (void *)g_vk.vkGetInstanceProcAddr(g_vk.inst, #fn); \
+    *(void **)(&g_vk.fn) = _p; \
+    if (!g_vk.fn) return false; \
+} while (0)
 
 static int32_t find_mem_type(uint32_t type_bits, VkFlags req_flags) {
     for (uint32_t i = 0; i < g_vk.mem_props.memoryTypeCount; ++i) {
@@ -674,7 +710,11 @@ static int32_t find_mem_type(uint32_t type_bits, VkFlags req_flags) {
 }
 
 static void build_prerotation_matrix(uint32_t transform, float m[16]) {
-    /* Applies Vulkan clip-space Y-flip (OpenGL Y-up -> Vulkan Y-down) + Android DPU pre-rotation */
+    /*
+     * Applies OpenGL->Vulkan clip-space Z [0..1] + Y-flip + Android DPU pre-rotation
+     * (surfaceCapabilities.currentTransform) directly in the projection/MVP matrix
+     * so Android's Hardware Composer never wastes GPU/bandwidth rotating the framebuffer!
+     */
     memset(m, 0, sizeof(float) * 16);
     m[10] = 0.5f; /* Map OpenGL Z [-1..1] -> Vulkan Z [0..1] */
     m[14] = 0.5f;
@@ -688,6 +728,52 @@ static void build_prerotation_matrix(uint32_t transform, float m[16]) {
     } else {
         m[0] = 1.0f; m[5] = -1.0f; /* Standard Identity + OpenGL->Vulkan Y-flip */
     }
+}
+
+/* Transform OpenGL bottom-left rect (gl_x, gl_y, gl_w, gl_h) in logical (log_w x log_h)
+ * into exact pre-rotated Vulkan top-left rect in physical swapchain (swap_ext) coordinates! */
+static void vk_transform_gl_rect(int32_t gl_x, int32_t gl_y, int32_t gl_w, int32_t gl_h,
+                                 int32_t log_w, int32_t log_h, bool clamp_to_fb,
+                                 float *out_x, float *out_y, float *out_w, float *out_h) {
+    float W = (float)g_vk.swap_ext.width;
+    float H = (float)g_vk.swap_ext.height;
+    float lw = (log_w > 0) ? (float)log_w : W;
+    float lh = (log_h > 0) ? (float)log_h : H;
+    float u0 = (float)gl_x / lw;
+    float u1 = (float)(gl_x + gl_w) / lw;
+    float v0 = (float)gl_y / lh;
+    float v1 = (float)(gl_y + gl_h) / lh;
+    if (clamp_to_fb) {
+        if (u0 < 0.0f) u0 = 0.0f;
+        if (u1 > 1.0f) u1 = 1.0f;
+        if (v0 < 0.0f) v0 = 0.0f;
+        if (v1 > 1.0f) v1 = 1.0f;
+    }
+
+    float x0, y0, x1, y1;
+    if (g_vk.pre_transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) {
+        x0 = v0 * W; x1 = v1 * W;
+        y0 = u0 * H; y1 = u1 * H;
+    } else if (g_vk.pre_transform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) {
+        x0 = (1.0f - u1) * W; x1 = (1.0f - u0) * W;
+        y0 = v0 * H;          y1 = v1 * H;
+    } else if (g_vk.pre_transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
+        x0 = (1.0f - v1) * W; x1 = (1.0f - v0) * W;
+        y0 = (1.0f - u1) * H; y1 = (1.0f - u0) * H;
+    } else {
+        x0 = u0 * W;          x1 = u1 * W;
+        y0 = (1.0f - v1) * H; y1 = (1.0f - v0) * H;
+    }
+    if (clamp_to_fb) {
+        if (x0 < 0.0f) x0 = 0.0f;
+        if (y0 < 0.0f) y0 = 0.0f;
+        if (x1 > W) x1 = W;
+        if (y1 > H) y1 = H;
+    }
+    *out_x = x0;
+    *out_y = y0;
+    *out_w = (x1 > x0) ? (x1 - x0) : 1.0f;
+    *out_h = (y1 > y0) ? (y1 - y0) : 1.0f;
 }
 
 static bool create_host_buffer(VkDeviceSize sz, VkFlags usage, VkBuffer *out_b, VkDeviceMemory *out_m, void **out_map) {
@@ -716,27 +802,117 @@ static void save_pipeline_cache(void) {
     }
 }
 
-static void update_tex_descriptors(uint32_t id) {
-    VkTexObj *t = &g_vk.textures[id];
-    if (!t->used || !t->view) return;
-    VkSampler samp = g_vk.samplers[t->sampler_idx & 7u];
-    for (int f = 0; f < VK_FRAMES_IN_FLIGHT; ++f) {
-        if (!t->dset[f]) {
-            VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_vk.dpool, 1, &g_vk.dset_layout };
-            if (g_vk.vkAllocateDescriptorSets(g_vk.dev, &ai, &t->dset[f]) != VK_SUCCESS) continue;
+static void vk_destroy_retired_entry(VkRetiredTex *r) {
+    if (!g_vk.dev || !r) return;
+    for (int s = 0; s < 8; ++s) {
+        if (r->dset[s]) {
+            g_vk.vkFreeDescriptorSets(g_vk.dev, g_vk.dpool, 1, &r->dset[s]);
+            r->dset[s] = 0;
         }
-        VkDescriptorBufferInfo bi = { g_vk.frames[f].ubo, 0, sizeof(Hm2VkUboData) };
-        VkDescriptorImageInfo  ii = { samp, t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        VkWriteDescriptorSet w[2];
-        memset(w, 0, sizeof(w));
-        w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[0].dstSet = t->dset[f]; w[0].dstBinding = 0; w[0].descriptorCount = 1;
-        w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; w[0].pBufferInfo = &bi;
-        w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[1].dstSet = t->dset[f]; w[1].dstBinding = 1; w[1].descriptorCount = 1;
-        w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[1].pImageInfo = &ii;
-        g_vk.vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
     }
+    if (r->view) { g_vk.vkDestroyImageView(g_vk.dev, r->view, NULL); r->view = 0; }
+    if (r->img)  { g_vk.vkDestroyImage(g_vk.dev, r->img, NULL);      r->img  = 0; }
+    if (r->mem)  { g_vk.vkFreeMemory(g_vk.dev, r->mem, NULL);        r->mem  = 0; }
+}
+
+static void vk_flush_retired(bool force_all) {
+    if (!g_vk.dev || g_vk.retired_count == 0) return;
+    if (force_all) {
+        g_vk.vkDeviceWaitIdle(g_vk.dev);
+        g_vk.completed_seq = g_vk.submit_seq;
+        for (size_t i = 0; i < g_vk.retired_count; ++i) {
+            vk_destroy_retired_entry(&g_vk.retired[i]);
+        }
+        g_vk.retired_count = 0;
+        return;
+    }
+    size_t dst = 0;
+    for (size_t i = 0; i < g_vk.retired_count; ++i) {
+        if (g_vk.retired[i].retire_seq <= g_vk.completed_seq) {
+            vk_destroy_retired_entry(&g_vk.retired[i]);
+        } else {
+            if (dst != i) g_vk.retired[dst] = g_vk.retired[i];
+            dst++;
+        }
+    }
+    g_vk.retired_count = dst;
+}
+
+static void vk_retire_tex_resources(VkTexObj *t) {
+    if (!g_vk.dev || !t) return;
+    bool has_any = (t->img != 0 || t->view != 0 || t->mem != 0);
+    for (int s = 0; s < 8; ++s) {
+        if (t->dset[s]) has_any = true;
+    }
+    if (!has_any) return;
+
+    VkRetiredTex rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.retire_seq = g_vk.submit_seq + (g_vk.frame_active ? 1ULL : 0ULL);
+    rt.img  = t->img;
+    rt.mem  = t->mem;
+    rt.view = t->view;
+    memcpy(rt.dset, t->dset, sizeof(rt.dset));
+
+    t->img = 0; t->mem = 0; t->view = 0;
+    memset(t->dset, 0, sizeof(t->dset));
+
+    if (rt.retire_seq <= g_vk.completed_seq) {
+        vk_destroy_retired_entry(&rt);
+        return;
+    }
+    if (!g_vk.frame_active && g_vk.retired_count >= 512u) {
+        vk_flush_retired(true);
+        vk_destroy_retired_entry(&rt);
+        return;
+    }
+    if (g_vk.retired_count >= g_vk.retired_cap) {
+        size_t ncap = (g_vk.retired_cap == 0) ? 256u : (g_vk.retired_cap * 2u);
+        VkRetiredTex *nb = (VkRetiredTex *)realloc(g_vk.retired, ncap * sizeof(VkRetiredTex));
+        if (!nb) {
+            if (!g_vk.frame_active) {
+                vk_flush_retired(true);
+                vk_destroy_retired_entry(&rt);
+            }
+            return;
+        }
+        g_vk.retired = nb;
+        g_vk.retired_cap = ncap;
+    }
+    g_vk.retired[g_vk.retired_count++] = rt;
+}
+
+static VkDescriptorSet vk_get_or_alloc_tex_dset(uint32_t id, uint8_t sidx) {
+    VkTexObj *t = &g_vk.textures[id];
+    if (!t->used || !t->view || !g_vk.ubo_ring) return VK_NULL_HANDLE;
+    sidx &= 7u;
+    if (t->dset[sidx]) return t->dset[sidx];
+
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_vk.dpool, 1, &g_vk.dset_layout };
+    if (g_vk.vkAllocateDescriptorSets(g_vk.dev, &ai, &dset) != VK_SUCCESS) {
+        vk_flush_retired(false);
+        if (g_vk.vkAllocateDescriptorSets(g_vk.dev, &ai, &dset) != VK_SUCCESS) {
+            for (int k = 0; k < 8; ++k) {
+                if (t->dset[k]) return t->dset[k];
+            }
+            return VK_NULL_HANDLE;
+        }
+    }
+
+    VkDescriptorBufferInfo bi = { g_vk.ubo_ring, 0, sizeof(Hm2VkUboData) };
+    VkDescriptorImageInfo  ii = { g_vk.samplers[sidx], t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet w[2];
+    memset(w, 0, sizeof(w));
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = dset; w[0].dstBinding = 0; w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; w[0].pBufferInfo = &bi;
+    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet = dset; w[1].dstBinding = 1; w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[1].pImageInfo = &ii;
+    g_vk.vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
+    t->dset[sidx] = dset;
+    return dset;
 }
 
 static bool vk_ensure_staging(size_t byte_sz) {
@@ -766,6 +942,16 @@ static void expand_rgb565_to_rgba8(const uint16_t *src, uint8_t *dst, size_t npi
     }
 }
 
+static void expand_rgba4444_to_rgba8(const uint16_t *src, uint8_t *dst, size_t npix) {
+    for (size_t i = 0; i < npix; ++i) {
+        uint16_t p = src[i];
+        dst[i * 4 + 0] = (uint8_t)(((p >> 12) & 0xFu) * 17u);
+        dst[i * 4 + 1] = (uint8_t)(((p >>  8) & 0xFu) * 17u);
+        dst[i * 4 + 2] = (uint8_t)(((p >>  4) & 0xFu) * 17u);
+        dst[i * 4 + 3] = (uint8_t)(( p        & 0xFu) * 17u);
+    }
+}
+
 static bool vk_copy_pixels_to_image(VkImage img, uint32_t old_layout, int x, int y, int w, int h, Hm2GpuTexFmt fmt, const void *pixels) {
     size_t npix = (size_t)w * (size_t)h;
     size_t byte_sz = npix * 4u;
@@ -773,6 +959,8 @@ static bool vk_copy_pixels_to_image(VkImage img, uint32_t old_layout, int x, int
 
     if (fmt == HM2_TEX_RGB565) {
         expand_rgb565_to_rgba8((const uint16_t *)pixels, (uint8_t *)g_vk.stg_map, npix);
+    } else if (fmt == HM2_TEX_RGBA4444) {
+        expand_rgba4444_to_rgba8((const uint16_t *)pixels, (uint8_t *)g_vk.stg_map, npix);
     } else {
         memcpy(g_vk.stg_map, pixels, byte_sz);
     }
@@ -816,6 +1004,7 @@ static bool vk_copy_pixels_to_image(VkImage img, uint32_t old_layout, int x, int
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
     g_vk.vkQueueSubmit(g_vk.queue, 1, &si, VK_NULL_HANDLE);
     g_vk.vkQueueWaitIdle(g_vk.queue);
+    g_vk.completed_seq = g_vk.submit_seq;
     g_vk.vkFreeCommandBuffers(g_vk.dev, g_vk.xfer_pool, 1, &cmd);
     return true;
 }
@@ -826,63 +1015,66 @@ static bool vk_upload_image_data(uint32_t id, int w, int h, Hm2GpuTexFmt fmt, co
     /* Always use VK_FORMAT_R8G8B8A8_UNORM (100% mandatory in Vulkan 1.1 spec on every Mali/Android GPU!) */
     uint32_t vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
     size_t byte_sz = (size_t)w * (size_t)h * 4u;
-    bool newly_created = false;
 
-    if (!t->used || t->w != w || t->h != h || t->vk_fmt != vk_fmt) {
-        if (t->img) {
-            g_vk.vkDeviceWaitIdle(g_vk.dev);
-            if (t->view) g_vk.vkDestroyImageView(g_vk.dev, t->view, NULL);
-            g_vk.vkDestroyImage(g_vk.dev, t->img, NULL);
-            if (t->mem) g_vk.vkFreeMemory(g_vk.dev, t->mem, NULL);
-            t->view = 0; t->img = 0; t->mem = 0;
-        }
-        VkImageCreateInfo ici;
-        memset(&ici, 0, sizeof(ici));
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D; ici.format = vk_fmt;
-        ici.extent.width = (uint32_t)w; ici.extent.height = (uint32_t)h; ici.extent.depth = 1;
-        ici.mipLevels = 1; ici.arrayLayers = 1; ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (g_vk.vkCreateImage(g_vk.dev, &ici, NULL, &t->img) != VK_SUCCESS) return false;
-
-        VkMemoryRequirements mr;
-        g_vk.vkGetImageMemoryRequirements(g_vk.dev, t->img, &mr);
-        int32_t mt = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mt < 0) mt = find_mem_type(mr.memoryTypeBits, 0);
-        if (mt < 0) return false;
-        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
-        if (g_vk.vkAllocateMemory(g_vk.dev, &mai, NULL, &t->mem) != VK_SUCCESS) return false;
-        g_vk.vkBindImageMemory(g_vk.dev, t->img, t->mem, 0);
-
-        VkImageViewCreateInfo ivci;
-        memset(&ivci, 0, sizeof(ivci));
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = t->img; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D; ivci.format = vk_fmt;
-        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        ivci.subresourceRange.levelCount = 1; ivci.subresourceRange.layerCount = 1;
-        if (g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &t->view) != VK_SUCCESS) return false;
-
-        if (!t->sampler_set) t->sampler_idx = 1u; /* Preserve sampler params if set BEFORE glTexImage2D! */
-        t->used = true; t->w = w; t->h = h; t->vk_fmt = vk_fmt;
-        t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        update_tex_descriptors(id);
-        newly_created = true;
-    } else if (t->used && pixels) {
-        /* Existing texture being overwritten in-place -> wait for GPU reads before transfer */
-        g_vk.vkDeviceWaitIdle(g_vk.dev);
+    /* Safely retire any existing image/descriptors so active or in-flight command buffers never read destroyed/overwritten textures! */
+    if (t->used || t->img) {
+        vk_retire_tex_resources(t);
     }
 
+    VkImageCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D; ici.format = vk_fmt;
+    ici.extent.width = (uint32_t)w; ici.extent.height = (uint32_t)h; ici.extent.depth = 1;
+    ici.mipLevels = 1; ici.arrayLayers = 1; ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g_vk.vkCreateImage(g_vk.dev, &ici, NULL, &t->img) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements mr;
+    g_vk.vkGetImageMemoryRequirements(g_vk.dev, t->img, &mr);
+    int32_t mt = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) mt = find_mem_type(mr.memoryTypeBits, 0);
+    if (mt < 0) {
+        g_vk.vkDestroyImage(g_vk.dev, t->img, NULL);
+        t->img = 0;
+        return false;
+    }
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
+    if (g_vk.vkAllocateMemory(g_vk.dev, &mai, NULL, &t->mem) != VK_SUCCESS) {
+        g_vk.vkDestroyImage(g_vk.dev, t->img, NULL);
+        t->img = 0;
+        return false;
+    }
+    g_vk.vkBindImageMemory(g_vk.dev, t->img, t->mem, 0);
+
+    VkImageViewCreateInfo ivci;
+    memset(&ivci, 0, sizeof(ivci));
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = t->img; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D; ivci.format = vk_fmt;
+    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ivci.subresourceRange.levelCount = 1; ivci.subresourceRange.layerCount = 1;
+    if (g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &t->view) != VK_SUCCESS) {
+        g_vk.vkDestroyImage(g_vk.dev, t->img, NULL);
+        g_vk.vkFreeMemory(g_vk.dev, t->mem, NULL);
+        t->img = 0; t->mem = 0;
+        return false;
+    }
+
+    if (!t->sampler_set) t->sampler_idx = 1u; /* Preserve sampler params if set BEFORE glTexImage2D! */
+    t->used = true; t->w = w; t->h = h; t->vk_fmt = vk_fmt;
+    t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    t->last_used_seq = 0;
+    vk_get_or_alloc_tex_dset(id, t->sampler_idx);
+
     if (!pixels) {
-        if (newly_created) {
-            void *zeros = calloc(1, byte_sz);
-            if (zeros) {
-                if (vk_copy_pixels_to_image(t->img, t->layout, 0, 0, w, h, HM2_TEX_RGBA8, zeros)) {
-                    t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                }
-                free(zeros);
+        void *zeros = calloc(1, byte_sz);
+        if (zeros) {
+            if (vk_copy_pixels_to_image(t->img, t->layout, 0, 0, w, h, HM2_TEX_RGBA8, zeros)) {
+                t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
+            free(zeros);
         }
         return true;
     }
@@ -931,7 +1123,12 @@ static VkPipeline get_or_create_pso(const Hm2GpuDrawCmd *cmd) {
     uint32_t bdst = map_gl_blend_factor(st->blend_dst);
     uint32_t beq  = map_gl_blend_op(st->blend_eq);
     uint32_t dfn  = map_gl_compare_op(st->depth_func);
-    uint32_t cm   = st->cull_enable ? (st->cull_mode == 0x0404u ? 1u : 2u) : 0u;
+    uint32_t cm   = 0u;
+    if (st->cull_enable) {
+        if (st->cull_mode == 0x0408u /* GL_FRONT_AND_BACK */) cm = 3u;
+        else if (st->cull_mode == 0x0404u /* GL_FRONT */)     cm = 1u;
+        else                                                  cm = 2u; /* GL_BACK */
+    }
 
     uint64_t key = (uint64_t)(cmd->topo & 7u)
                  | ((uint64_t)(cmd->uniforms->alpha_test ? 1u : 0u) << 3)
@@ -970,12 +1167,19 @@ static VkPipeline get_or_create_pso(const Hm2GpuDrawCmd *cmd) {
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, topo, 0 };
 
     VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
-    VkFlags cull = VK_CULL_MODE_NONE;
-    if (st->cull_enable) cull = (st->cull_mode == 0x0404u) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
-    /* CRITICAL: prerot_mat flips Y (det = -1), inverting triangle winding -> VK_FRONT_FACE_CLOCKWISE! */
+    VkFlags cull = (VkFlags)cm;
+    /*
+     * CRITICAL WINDING FIX:
+     * OpenGL front-facing triangles are CCW in Y-up space (positive area).
+     * prerot_mat flips Y (and applies 0/90/180/270 pre-rotation, all det = -1) into Vulkan's Y-down
+     * framebuffer, where Vulkan's rasterizer computes signed area a = -0.5 * sum(x_i*y_{i+1} - x_{i+1}*y_i).
+     * Because Vulkan's Y-down area formula already carries a minus sign, right-side-up OpenGL CCW triangles
+     * have positive area (a > 0) in Vulkan -> MUST be VK_FRONT_FACE_COUNTER_CLOCKWISE!
+     * (VK_FRONT_FACE_CLOCKWISE inverted backface culling, culling 100% of terrain, skybox, 2D menus, and front faces!)
+     */
     VkPipelineRasterizationStateCreateInfo rs = {
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0, 0, 0,
-        VK_POLYGON_MODE_FILL, cull, VK_FRONT_FACE_CLOCKWISE, 0, 0.0f, 0.0f, 0.0f, 1.0f
+        VK_POLYGON_MODE_FILL, cull, VK_FRONT_FACE_COUNTER_CLOCKWISE, 0, 0.0f, 0.0f, 0.0f, 1.0f
     };
     VkPipelineMultisampleStateCreateInfo ms = {
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT, 0, 1.0f, NULL, 0, 0
@@ -1020,16 +1224,248 @@ static VkPipeline get_or_create_pso(const Hm2GpuDrawCmd *cmd) {
     return pso;
 }
 
+static void vk_destroy_swapchain_resources(bool destroy_rpass_and_psos) {
+    if (!g_vk.dev) return;
+    g_vk.vkDeviceWaitIdle(g_vk.dev);
+    g_vk.completed_seq = g_vk.submit_seq;
+    vk_flush_retired(false);
+    g_vk.frame_active = false;
+    g_vk.clear_pending = false;
+    if (destroy_rpass_and_psos) {
+        for (int i = 0; i < g_vk.pso_count; ++i) {
+            if (g_vk.psos[i].pso) g_vk.vkDestroyPipeline(g_vk.dev, g_vk.psos[i].pso, NULL);
+        }
+        g_vk.pso_count = 0;
+    }
+    for (uint32_t i = 0; i < g_vk.img_count; ++i) {
+        if (g_vk.sem_done[i])   { g_vk.vkDestroySemaphore(g_vk.dev, g_vk.sem_done[i], NULL); g_vk.sem_done[i] = 0; }
+        if (g_vk.fbs[i])        { g_vk.vkDestroyFramebuffer(g_vk.dev, g_vk.fbs[i], NULL); g_vk.fbs[i] = 0; }
+        if (g_vk.swap_views[i]) { g_vk.vkDestroyImageView(g_vk.dev, g_vk.swap_views[i], NULL); g_vk.swap_views[i] = 0; }
+        g_vk.swap_imgs[i] = 0;
+    }
+    g_vk.img_count = 0;
+    if (g_vk.depth_view) { g_vk.vkDestroyImageView(g_vk.dev, g_vk.depth_view, NULL); g_vk.depth_view = 0; }
+    if (g_vk.depth_img)  { g_vk.vkDestroyImage(g_vk.dev, g_vk.depth_img, NULL); g_vk.depth_img = 0; }
+    if (g_vk.depth_mem)  { g_vk.vkFreeMemory(g_vk.dev, g_vk.depth_mem, NULL); g_vk.depth_mem = 0; }
+    if (destroy_rpass_and_psos && g_vk.rpass) {
+        g_vk.vkDestroyRenderPass(g_vk.dev, g_vk.rpass, NULL);
+        g_vk.rpass = 0;
+    }
+    if (g_vk.swap) {
+        g_vk.vkDestroySwapchainKHR(g_vk.dev, g_vk.swap, NULL);
+        g_vk.swap = 0;
+    }
+}
+
+static bool vk_create_swapchain_resources(int fb_w, int fb_h) {
+    if (!g_vk.dev || !g_vk.surface) return false;
+
+    VkSurfaceCapabilitiesKHR caps;
+    memset(&caps, 0, sizeof(caps));
+    if (g_vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps) != VK_SUCCESS) {
+        return false;
+    }
+
+    uint32_t fcnt = 8;
+    VkSurfaceFormatKHR fmts[8];
+    if (g_vk.vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &fcnt, fmts) != VK_SUCCESS || fcnt == 0) {
+        return false;
+    }
+    uint32_t chosen_fmt = fmts[0].format;
+    for (uint32_t i = 0; i < fcnt; ++i) {
+        if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM || fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) {
+            chosen_fmt = fmts[i].format;
+            break;
+        }
+    }
+
+    VkExtent2D ext;
+    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu) {
+        ext = caps.currentExtent;
+    } else {
+        ext.width  = (uint32_t)((fb_w > 0) ? fb_w : 1280);
+        ext.height = (uint32_t)((fb_h > 0) ? fb_h : 720);
+        if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
+        if (ext.width  > caps.maxImageExtent.width)  ext.width  = caps.maxImageExtent.width;
+        if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
+        if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+    }
+    if (ext.width == 0 || ext.height == 0) return false;
+
+    /* Handle surfaceCapabilities.currentTransform (pre-rotation) in projection/MVP matrix + viewport/scissor! */
+    g_vk.swap_ext = ext;
+    uint32_t ct = caps.currentTransform;
+    if (ct == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+        ct == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ||
+        ct == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ||
+        ct == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+        g_vk.pre_transform = ct;
+    } else {
+        g_vk.pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    }
+    build_prerotation_matrix(g_vk.pre_transform, g_vk.prerot_mat);
+
+    /* If swapchain format changed, rebuild RenderPass & cached PSOs cleanly */
+    if (g_vk.rpass && g_vk.swap_fmt != chosen_fmt) {
+        for (int i = 0; i < g_vk.pso_count; ++i) {
+            if (g_vk.psos[i].pso) g_vk.vkDestroyPipeline(g_vk.dev, g_vk.psos[i].pso, NULL);
+        }
+        g_vk.pso_count = 0;
+        g_vk.vkDestroyRenderPass(g_vk.dev, g_vk.rpass, NULL);
+        g_vk.rpass = 0;
+    }
+    g_vk.swap_fmt = chosen_fmt;
+
+    uint32_t desired_imgs = (caps.minImageCount < 3u) ? 3u : caps.minImageCount;
+    if (caps.maxImageCount > 0 && desired_imgs > caps.maxImageCount) desired_imgs = caps.maxImageCount;
+    VkFlags comp_alpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+                         ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+
+    VkSwapchainCreateInfoKHR sci = {
+        VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, g_vk.surface,
+        desired_imgs, g_vk.swap_fmt, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, g_vk.swap_ext, 1,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
+        g_vk.pre_transform, comp_alpha, VK_PRESENT_MODE_FIFO_KHR, 1, VK_NULL_HANDLE
+    };
+    if (g_vk.vkCreateSwapchainKHR(g_vk.dev, &sci, NULL, &g_vk.swap) != VK_SUCCESS) return false;
+    g_vk.img_count = 6;
+    if (g_vk.vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swap, &g_vk.img_count, g_vk.swap_imgs) != VK_SUCCESS || g_vk.img_count == 0) {
+        return false;
+    }
+
+    /* ARM Mali Transient Lazily-Allocated Depth Attachment (24/32-bit pure depth preferred -> 0 Z-fighting + 0 Bytes DRAM!) */
+    if (g_vk.depth_fmt == 0) {
+        g_vk.depth_fmt = VK_FORMAT_D16_UNORM;
+        const uint32_t depth_cands[4] = {
+            VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM
+        };
+        for (int i = 0; i < 4; ++i) {
+            VkFormatProperties fp;
+            memset(&fp, 0, sizeof(fp));
+            g_vk.vkGetPhysicalDeviceFormatProperties(g_vk.phys, depth_cands[i], &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                g_vk.depth_fmt = depth_cands[i];
+                break;
+            }
+        }
+    }
+
+    VkImageCreateInfo dici;
+    memset(&dici, 0, sizeof(dici));
+    dici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    dici.imageType = VK_IMAGE_TYPE_2D; dici.format = g_vk.depth_fmt;
+    dici.extent.width = g_vk.swap_ext.width; dici.extent.height = g_vk.swap_ext.height; dici.extent.depth = 1;
+    dici.mipLevels = 1; dici.arrayLayers = 1; dici.samples = VK_SAMPLE_COUNT_1_BIT;
+    dici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    dici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    dici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; dici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (g_vk.vkCreateImage(g_vk.dev, &dici, NULL, &g_vk.depth_img) != VK_SUCCESS) return false;
+    VkMemoryRequirements dreq;
+    g_vk.vkGetImageMemoryRequirements(g_vk.dev, g_vk.depth_img, &dreq);
+    int32_t dmt = find_mem_type(dreq.memoryTypeBits, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    if (dmt >= 0) {
+        g_vk.depth_is_lazy = true;
+    } else {
+        g_vk.depth_is_lazy = false;
+        dmt = find_mem_type(dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
+    if (dmt < 0) return false;
+    VkMemoryAllocateInfo dmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, dreq.size, (uint32_t)dmt };
+    if (g_vk.vkAllocateMemory(g_vk.dev, &dmai, NULL, &g_vk.depth_mem) != VK_SUCCESS) return false;
+    g_vk.vkBindImageMemory(g_vk.dev, g_vk.depth_img, g_vk.depth_mem, 0);
+
+    VkImageViewCreateInfo divci;
+    memset(&divci, 0, sizeof(divci));
+    divci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    divci.image = g_vk.depth_img; divci.viewType = VK_IMAGE_VIEW_TYPE_2D; divci.format = g_vk.depth_fmt;
+    divci.subresourceRange.aspectMask = (g_vk.depth_fmt == VK_FORMAT_D24_UNORM_S8_UINT)
+        ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT;
+    divci.subresourceRange.levelCount = 1; divci.subresourceRange.layerCount = 1;
+    if (g_vk.vkCreateImageView(g_vk.dev, &divci, NULL, &g_vk.depth_view) != VK_SUCCESS) return false;
+
+    /* RenderPass: Color LOAD_CLEAR/STORE, Depth LOAD_CLEAR/STORE_DONT_CARE + full Color+Depth subpass dependency! */
+    if (!g_vk.rpass) {
+        VkAttachmentDescription atts[2] = {
+            { 0, g_vk.swap_fmt, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+              VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR },
+            { 0, g_vk.depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+              VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
+        };
+        VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        VkAttachmentReference dref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sp.colorAttachmentCount = 1; sp.pColorAttachments = &cref; sp.pDepthStencilAttachment = &dref;
+        VkSubpassDependency dep = {
+            VK_SUBPASS_EXTERNAL, 0,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+            0,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            0
+        };
+        VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 2, atts, 1, &sp, 1, &dep };
+        if (g_vk.vkCreateRenderPass(g_vk.dev, &rpci, NULL, &g_vk.rpass) != VK_SUCCESS) return false;
+    }
+
+    for (uint32_t i = 0; i < g_vk.img_count; ++i) {
+        VkImageViewCreateInfo ivci;
+        memset(&ivci, 0, sizeof(ivci));
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = g_vk.swap_imgs[i]; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D; ivci.format = g_vk.swap_fmt;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ivci.subresourceRange.levelCount = 1; ivci.subresourceRange.layerCount = 1;
+        if (g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &g_vk.swap_views[i]) != VK_SUCCESS) return false;
+        VkImageView fb_atts[2] = { g_vk.swap_views[i], g_vk.depth_view };
+        VkFramebufferCreateInfo fbci = {
+            VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g_vk.rpass, 2, fb_atts, g_vk.swap_ext.width, g_vk.swap_ext.height, 1
+        };
+        if (g_vk.vkCreateFramebuffer(g_vk.dev, &fbci, NULL, &g_vk.fbs[i]) != VK_SUCCESS) return false;
+        VkSemaphoreCreateInfo smi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
+        if (g_vk.vkCreateSemaphore(g_vk.dev, &smi, NULL, &g_vk.sem_done[i]) != VK_SUCCESS) return false;
+    }
+
+    g_vk.swapchain_dirty = false;
+    return true;
+}
+
+static bool vk_recreate_swapchain(void) {
+    if (!g_vk.inited || g_vk.surface_lost || !g_vk.surface) return false;
+    vk_destroy_swapchain_resources(false);
+    return vk_create_swapchain_resources(g_vk.last_fb_w, g_vk.last_fb_h);
+}
+
 static bool vk_begin_frame_if_needed(void) {
-    if (!g_vk.inited) return false;
+    if (!g_vk.inited || g_vk.surface_lost || !g_vk.swap) return false;
     if (g_vk.frame_active) return true;
+    if (g_vk.swapchain_dirty) {
+        if (!vk_recreate_swapchain()) return false;
+    }
+
     VkFrameCtx *fr = &g_vk.frames[g_vk.cur_frame];
     g_vk.vkWaitForFences(g_vk.dev, 1, &fr->fence, 1, UINT64_MAX);
-    g_vk.vkResetFences(g_vk.dev, 1, &fr->fence);
+    if (fr->submitted_seq > g_vk.completed_seq) {
+        g_vk.completed_seq = fr->submitted_seq;
+    }
+    if (g_vk.retired_count > 0) {
+        vk_flush_retired(false);
+    }
 
     VkResult ar = g_vk.vkAcquireNextImageKHR(g_vk.dev, g_vk.swap, UINT64_MAX, fr->sem_acq, VK_NULL_HANDLE, &g_vk.cur_img_idx);
-    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) return false;
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+        /* OUT_OF_DATE: image not acquired and fr->sem_acq NOT signaled -> safe to recreate and re-acquire! */
+        if (!vk_recreate_swapchain()) return false;
+        ar = g_vk.vkAcquireNextImageKHR(g_vk.dev, g_vk.swap, UINT64_MAX, fr->sem_acq, VK_NULL_HANDLE, &g_vk.cur_img_idx);
+        if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) return false;
+    } else if (ar == VK_SUBOPTIMAL_KHR) {
+        /* SUBOPTIMAL: image WAS acquired and fr->sem_acq WAS signaled -> consume it this frame, recreate after present! */
+        g_vk.swapchain_dirty = true;
+    } else if (ar != VK_SUCCESS) {
+        return false;
+    }
 
+    g_vk.vkResetFences(g_vk.dev, 1, &fr->fence);
     g_vk.vkResetCommandPool(g_vk.dev, fr->pool, 0);
     fr->vbo_cur = 0; fr->ibo_cur = 0; fr->ubo_cur = 0;
 
@@ -1047,6 +1483,7 @@ static bool vk_begin_frame_if_needed(void) {
     };
     g_vk.vkCmdBeginRenderPass(fr->cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     g_vk.frame_active = true;
+    g_vk.clear_pending = false;
     return true;
 }
 
@@ -1054,10 +1491,13 @@ static bool vk_init_android(void *native_window, int fb_w, int fb_h, const char 
     if (!native_window) return false;
     memset(&g_vk, 0, sizeof(g_vk));
     g_vk.native_win = native_window;
+    g_vk.last_fb_w  = (fb_w > 0) ? fb_w : 1280;
+    g_vk.last_fb_h  = (fb_h > 0) ? fb_h : 720;
     if (cache_dir && cache_dir[0]) {
-        snprintf(g_vk.cache_path, sizeof(g_vk.cache_path), "%s/mali_vk_pipeline.cache", cache_dir);
+        snprintf(g_vk.cache_path, sizeof(g_vk.cache_path), "%s/mali_vk_pipeline_v2.cache", cache_dir);
     }
 
+    /* Dynamic Vulkan loading via dlopen("libvulkan.so") — zero static linking! */
     g_vk.lib_vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!g_vk.lib_vk) return false;
     g_vk.vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_vk.lib_vk, "vkGetInstanceProcAddr");
@@ -1070,37 +1510,14 @@ static bool vk_init_android(void *native_window, int fb_w, int fb_h, const char 
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 2, inst_exts };
     if (g_vk.vkCreateInstance(&ici, NULL, &g_vk.inst) != VK_SUCCESS) return false;
 
+    /* Instance-level function loading */
     VK_LOAD(vkDestroyInstance); VK_LOAD(vkEnumeratePhysicalDevices); VK_LOAD(vkGetPhysicalDeviceProperties);
     VK_LOAD(vkGetPhysicalDeviceFormatProperties);
     VK_LOAD(vkGetPhysicalDeviceMemoryProperties); VK_LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
-    VK_LOAD(vkCreateDevice); VK_LOAD(vkDestroyDevice); VK_LOAD(vkGetDeviceQueue); VK_LOAD(vkDeviceWaitIdle);
+    VK_LOAD(vkCreateDevice); VK_LOAD(vkGetDeviceProcAddr);
     VK_LOAD(vkCreateAndroidSurfaceKHR); VK_LOAD(vkDestroySurfaceKHR);
     VK_LOAD(vkGetPhysicalDeviceSurfaceSupportKHR); VK_LOAD(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     VK_LOAD(vkGetPhysicalDeviceSurfaceFormatsKHR);
-    VK_LOAD(vkCreateSwapchainKHR); VK_LOAD(vkDestroySwapchainKHR); VK_LOAD(vkGetSwapchainImagesKHR);
-    VK_LOAD(vkAcquireNextImageKHR); VK_LOAD(vkQueuePresentKHR);
-    VK_LOAD(vkCreateImage); VK_LOAD(vkDestroyImage); VK_LOAD(vkGetImageMemoryRequirements); VK_LOAD(vkBindImageMemory);
-    VK_LOAD(vkCreateImageView); VK_LOAD(vkDestroyImageView); VK_LOAD(vkCreateSampler); VK_LOAD(vkDestroySampler);
-    VK_LOAD(vkCreateBuffer); VK_LOAD(vkDestroyBuffer); VK_LOAD(vkGetBufferMemoryRequirements); VK_LOAD(vkBindBufferMemory);
-    VK_LOAD(vkAllocateMemory); VK_LOAD(vkFreeMemory); VK_LOAD(vkMapMemory); VK_LOAD(vkUnmapMemory);
-    VK_LOAD(vkCreateRenderPass); VK_LOAD(vkDestroyRenderPass); VK_LOAD(vkCreateFramebuffer); VK_LOAD(vkDestroyFramebuffer);
-    VK_LOAD(vkCreateShaderModule); VK_LOAD(vkDestroyShaderModule);
-    VK_LOAD(vkCreatePipelineCache); VK_LOAD(vkGetPipelineCacheData); VK_LOAD(vkDestroyPipelineCache);
-    VK_LOAD(vkCreateDescriptorSetLayout); VK_LOAD(vkDestroyDescriptorSetLayout);
-    VK_LOAD(vkCreateDescriptorPool); VK_LOAD(vkDestroyDescriptorPool);
-    VK_LOAD(vkAllocateDescriptorSets); VK_LOAD(vkFreeDescriptorSets); VK_LOAD(vkUpdateDescriptorSets);
-    VK_LOAD(vkCreatePipelineLayout); VK_LOAD(vkDestroyPipelineLayout);
-    VK_LOAD(vkCreateGraphicsPipelines); VK_LOAD(vkDestroyPipeline);
-    VK_LOAD(vkCreateCommandPool); VK_LOAD(vkDestroyCommandPool); VK_LOAD(vkResetCommandPool);
-    VK_LOAD(vkAllocateCommandBuffers); VK_LOAD(vkFreeCommandBuffers);
-    VK_LOAD(vkBeginCommandBuffer); VK_LOAD(vkEndCommandBuffer);
-    VK_LOAD(vkCmdBeginRenderPass); VK_LOAD(vkCmdEndRenderPass); VK_LOAD(vkCmdBindPipeline);
-    VK_LOAD(vkCmdSetViewport); VK_LOAD(vkCmdSetScissor);
-    VK_LOAD(vkCmdBindVertexBuffers); VK_LOAD(vkCmdBindIndexBuffer); VK_LOAD(vkCmdBindDescriptorSets);
-    VK_LOAD(vkCmdDraw); VK_LOAD(vkCmdDrawIndexed); VK_LOAD(vkCmdClearAttachments);
-    VK_LOAD(vkCmdPipelineBarrier); VK_LOAD(vkCmdCopyBufferToImage);
-    VK_LOAD(vkCreateFence); VK_LOAD(vkDestroyFence); VK_LOAD(vkWaitForFences); VK_LOAD(vkResetFences);
-    VK_LOAD(vkCreateSemaphore); VK_LOAD(vkDestroySemaphore); VK_LOAD(vkQueueSubmit); VK_LOAD(vkQueueWaitIdle);
 
     VkAndroidSurfaceCreateInfoKHR asci = { VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, NULL, 0, native_window };
     if (g_vk.vkCreateAndroidSurfaceKHR(g_vk.inst, &asci, NULL, &g_vk.surface) != VK_SUCCESS) return false;
@@ -1129,115 +1546,37 @@ static bool vk_init_android(void *native_window, int fb_w, int fb_h, const char 
     const char *dev_exts[1] = { "VK_KHR_swapchain" };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, dev_exts, NULL };
     if (g_vk.vkCreateDevice(g_vk.phys, &dci, NULL, &g_vk.dev) != VK_SUCCESS) return false;
+
+    /* Direct device-level dispatch via vkGetDeviceProcAddr (zero loader trampoline overhead on Android Mali!) */
+    VK_DEV_LOAD(vkDestroyDevice); VK_DEV_LOAD(vkGetDeviceQueue); VK_DEV_LOAD(vkDeviceWaitIdle);
+    VK_DEV_LOAD(vkCreateSwapchainKHR); VK_DEV_LOAD(vkDestroySwapchainKHR); VK_DEV_LOAD(vkGetSwapchainImagesKHR);
+    VK_DEV_LOAD(vkAcquireNextImageKHR); VK_DEV_LOAD(vkQueuePresentKHR);
+    VK_DEV_LOAD(vkCreateImage); VK_DEV_LOAD(vkDestroyImage); VK_DEV_LOAD(vkGetImageMemoryRequirements); VK_DEV_LOAD(vkBindImageMemory);
+    VK_DEV_LOAD(vkCreateImageView); VK_DEV_LOAD(vkDestroyImageView); VK_DEV_LOAD(vkCreateSampler); VK_DEV_LOAD(vkDestroySampler);
+    VK_DEV_LOAD(vkCreateBuffer); VK_DEV_LOAD(vkDestroyBuffer); VK_DEV_LOAD(vkGetBufferMemoryRequirements); VK_DEV_LOAD(vkBindBufferMemory);
+    VK_DEV_LOAD(vkAllocateMemory); VK_DEV_LOAD(vkFreeMemory); VK_DEV_LOAD(vkMapMemory); VK_DEV_LOAD(vkUnmapMemory);
+    VK_DEV_LOAD(vkCreateRenderPass); VK_DEV_LOAD(vkDestroyRenderPass); VK_DEV_LOAD(vkCreateFramebuffer); VK_DEV_LOAD(vkDestroyFramebuffer);
+    VK_DEV_LOAD(vkCreateShaderModule); VK_DEV_LOAD(vkDestroyShaderModule);
+    VK_DEV_LOAD(vkCreatePipelineCache); VK_DEV_LOAD(vkGetPipelineCacheData); VK_DEV_LOAD(vkDestroyPipelineCache);
+    VK_DEV_LOAD(vkCreateDescriptorSetLayout); VK_DEV_LOAD(vkDestroyDescriptorSetLayout);
+    VK_DEV_LOAD(vkCreateDescriptorPool); VK_DEV_LOAD(vkDestroyDescriptorPool);
+    VK_DEV_LOAD(vkAllocateDescriptorSets); VK_DEV_LOAD(vkFreeDescriptorSets); VK_DEV_LOAD(vkUpdateDescriptorSets);
+    VK_DEV_LOAD(vkCreatePipelineLayout); VK_DEV_LOAD(vkDestroyPipelineLayout);
+    VK_DEV_LOAD(vkCreateGraphicsPipelines); VK_DEV_LOAD(vkDestroyPipeline);
+    VK_DEV_LOAD(vkCreateCommandPool); VK_DEV_LOAD(vkDestroyCommandPool); VK_DEV_LOAD(vkResetCommandPool);
+    VK_DEV_LOAD(vkAllocateCommandBuffers); VK_DEV_LOAD(vkFreeCommandBuffers);
+    VK_DEV_LOAD(vkBeginCommandBuffer); VK_DEV_LOAD(vkEndCommandBuffer);
+    VK_DEV_LOAD(vkCmdBeginRenderPass); VK_DEV_LOAD(vkCmdEndRenderPass); VK_DEV_LOAD(vkCmdBindPipeline);
+    VK_DEV_LOAD(vkCmdSetViewport); VK_DEV_LOAD(vkCmdSetScissor);
+    VK_DEV_LOAD(vkCmdBindVertexBuffers); VK_DEV_LOAD(vkCmdBindIndexBuffer); VK_DEV_LOAD(vkCmdBindDescriptorSets);
+    VK_DEV_LOAD(vkCmdDraw); VK_DEV_LOAD(vkCmdDrawIndexed); VK_DEV_LOAD(vkCmdClearAttachments);
+    VK_DEV_LOAD(vkCmdPipelineBarrier); VK_DEV_LOAD(vkCmdCopyBufferToImage);
+    VK_DEV_LOAD(vkCreateFence); VK_DEV_LOAD(vkDestroyFence); VK_DEV_LOAD(vkWaitForFences); VK_DEV_LOAD(vkResetFences);
+    VK_DEV_LOAD(vkCreateSemaphore); VK_DEV_LOAD(vkDestroySemaphore); VK_DEV_LOAD(vkQueueSubmit); VK_DEV_LOAD(vkQueueWaitIdle);
+
     g_vk.vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
-    /* Swapchain with Mali / Android DPU Pre-Rotation! */
-    VkSurfaceCapabilitiesKHR caps;
-    g_vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
-    uint32_t fcnt = 8; VkSurfaceFormatKHR fmts[8];
-    g_vk.vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &fcnt, fmts);
-    g_vk.swap_fmt = (fcnt > 0) ? fmts[0].format : VK_FORMAT_R8G8B8A8_UNORM;
-    for (uint32_t i = 0; i < fcnt; ++i) {
-        if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM || fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) {
-            g_vk.swap_fmt = fmts[i].format; break;
-        }
-    }
-    g_vk.swap_ext = (caps.currentExtent.width != 0xFFFFFFFFu) ? caps.currentExtent : (VkExtent2D){ (uint32_t)fb_w, (uint32_t)fb_h };
-    g_vk.pre_transform = caps.currentTransform ? caps.currentTransform : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    build_prerotation_matrix(g_vk.pre_transform, g_vk.prerot_mat);
-
-    uint32_t desired_imgs = (caps.minImageCount < 3u) ? 3u : caps.minImageCount;
-    if (caps.maxImageCount > 0 && desired_imgs > caps.maxImageCount) desired_imgs = caps.maxImageCount;
-    VkFlags comp_alpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
-                         ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-
-    VkSwapchainCreateInfoKHR sci = {
-        VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, g_vk.surface,
-        desired_imgs, g_vk.swap_fmt, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, g_vk.swap_ext, 1,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
-        g_vk.pre_transform, comp_alpha, VK_PRESENT_MODE_FIFO_KHR, 1, VK_NULL_HANDLE
-    };
-    if (g_vk.vkCreateSwapchainKHR(g_vk.dev, &sci, NULL, &g_vk.swap) != VK_SUCCESS) return false;
-    g_vk.img_count = 6;
-    g_vk.vkGetSwapchainImagesKHR(g_vk.dev, g_vk.swap, &g_vk.img_count, g_vk.swap_imgs);
-
-    /* ARM Mali Transient Lazily-Allocated Depth Attachment (24/32-bit preferred -> 0 Z-fighting + 0 Bytes DRAM!) */
-    g_vk.depth_fmt = VK_FORMAT_D16_UNORM;
-    const uint32_t depth_cands[3] = { VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM };
-    for (int i = 0; i < 3; ++i) {
-        VkFormatProperties fp;
-        memset(&fp, 0, sizeof(fp));
-        g_vk.vkGetPhysicalDeviceFormatProperties(g_vk.phys, depth_cands[i], &fp);
-        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
-            g_vk.depth_fmt = depth_cands[i];
-            break;
-        }
-    }
-    VkImageCreateInfo dici;
-    memset(&dici, 0, sizeof(dici));
-    dici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    dici.imageType = VK_IMAGE_TYPE_2D; dici.format = g_vk.depth_fmt;
-    dici.extent.width = g_vk.swap_ext.width; dici.extent.height = g_vk.swap_ext.height; dici.extent.depth = 1;
-    dici.mipLevels = 1; dici.arrayLayers = 1; dici.samples = VK_SAMPLE_COUNT_1_BIT;
-    dici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    dici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-    dici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; dici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (g_vk.vkCreateImage(g_vk.dev, &dici, NULL, &g_vk.depth_img) != VK_SUCCESS) return false;
-    VkMemoryRequirements dreq;
-    g_vk.vkGetImageMemoryRequirements(g_vk.dev, g_vk.depth_img, &dreq);
-    int32_t dmt = find_mem_type(dreq.memoryTypeBits, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
-    if (dmt >= 0) {
-        g_vk.depth_is_lazy = true;
-    } else {
-        dmt = find_mem_type(dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    }
-    if (dmt < 0) return false;
-    VkMemoryAllocateInfo dmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, dreq.size, (uint32_t)dmt };
-    if (g_vk.vkAllocateMemory(g_vk.dev, &dmai, NULL, &g_vk.depth_mem) != VK_SUCCESS) return false;
-    g_vk.vkBindImageMemory(g_vk.dev, g_vk.depth_img, g_vk.depth_mem, 0);
-
-    VkImageViewCreateInfo divci;
-    memset(&divci, 0, sizeof(divci));
-    divci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    divci.image = g_vk.depth_img; divci.viewType = VK_IMAGE_VIEW_TYPE_2D; divci.format = g_vk.depth_fmt;
-    divci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    divci.subresourceRange.levelCount = 1; divci.subresourceRange.layerCount = 1;
-    if (g_vk.vkCreateImageView(g_vk.dev, &divci, NULL, &g_vk.depth_view) != VK_SUCCESS) return false;
-
-    /* RenderPass: Color LOAD_CLEAR/STORE, Depth LOAD_CLEAR/STORE_DONT_CARE (Mali TBR Golden Rule!) */
-    VkAttachmentDescription atts[2] = {
-        { 0, g_vk.swap_fmt, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
-          VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR },
-        { 0, g_vk.depth_fmt, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-          VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
-    };
-    VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-    VkAttachmentReference dref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
-    VkSubpassDescription sp;
-    memset(&sp, 0, sizeof(sp));
-    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sp.colorAttachmentCount = 1; sp.pColorAttachments = &cref; sp.pDepthStencilAttachment = &dref;
-    VkSubpassDependency dep = {
-        VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0
-    };
-    VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 2, atts, 1, &sp, 1, &dep };
-    if (g_vk.vkCreateRenderPass(g_vk.dev, &rpci, NULL, &g_vk.rpass) != VK_SUCCESS) return false;
-
-    for (uint32_t i = 0; i < g_vk.img_count; ++i) {
-        VkImageViewCreateInfo ivci;
-        memset(&ivci, 0, sizeof(ivci));
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = g_vk.swap_imgs[i]; ivci.viewType = VK_IMAGE_VIEW_TYPE_2D; ivci.format = g_vk.swap_fmt;
-        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        ivci.subresourceRange.levelCount = 1; ivci.subresourceRange.layerCount = 1;
-        g_vk.vkCreateImageView(g_vk.dev, &ivci, NULL, &g_vk.swap_views[i]);
-        VkImageView fb_atts[2] = { g_vk.swap_views[i], g_vk.depth_view };
-        VkFramebufferCreateInfo fbci = {
-            VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, g_vk.rpass, 2, fb_atts, g_vk.swap_ext.width, g_vk.swap_ext.height, 1
-        };
-        g_vk.vkCreateFramebuffer(g_vk.dev, &fbci, NULL, &g_vk.fbs[i]);
-    }
+    if (!vk_create_swapchain_resources(g_vk.last_fb_w, g_vk.last_fb_h)) return false;
 
     /* Load persistent Mali VkPipelineCache from disk if present */
     void *pc_data = NULL; size_t pc_sz = 0;
@@ -1276,12 +1615,12 @@ static bool vk_init_android(void *native_window, int fb_w, int fb_h, const char 
     g_vk.vkCreatePipelineLayout(g_vk.dev, &plci, NULL, &g_vk.pipe_layout);
 
     VkDescriptorPoolSize psizes[2] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, HM2_GPU_MAX_TEX * VK_FRAMES_IN_FLIGHT },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, HM2_GPU_MAX_TEX * VK_FRAMES_IN_FLIGHT }
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, HM2_GPU_MAX_TEX * 3u },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, HM2_GPU_MAX_TEX * 3u }
     };
     VkDescriptorPoolCreateInfo dpci = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        HM2_GPU_MAX_TEX * VK_FRAMES_IN_FLIGHT, 2, psizes
+        HM2_GPU_MAX_TEX * 3u, 2, psizes
     };
     g_vk.vkCreateDescriptorPool(g_vk.dev, &dpci, NULL, &g_vk.dpool);
 
@@ -1304,7 +1643,11 @@ static bool vk_init_android(void *native_window, int fb_w, int fb_h, const char 
     VkCommandPoolCreateInfo xcpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_vk.qfam };
     g_vk.vkCreateCommandPool(g_vk.dev, &xcpci, NULL, &g_vk.xfer_pool);
 
-    /* Per-frame ring buffers & sync primitives (2 frames-in-flight) */
+    /* Shared dynamic UBO ring across all frames-in-flight + per-frame VBO/IBO rings */
+    if (!create_host_buffer((VkDeviceSize)VK_FRAMES_IN_FLIGHT * VK_MAX_DRAWS_FRAME * VK_UBO_STRIDE,
+                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &g_vk.ubo_ring, &g_vk.ubo_mem, (void **)&g_vk.ubo_map)) {
+        return false;
+    }
     for (int f = 0; f < VK_FRAMES_IN_FLIGHT; ++f) {
         VkFrameCtx *fr = &g_vk.frames[f];
         g_vk.vkCreateCommandPool(g_vk.dev, &xcpci, NULL, &fr->pool);
@@ -1314,11 +1657,9 @@ static bool vk_init_android(void *native_window, int fb_w, int fb_h, const char 
         VkSemaphoreCreateInfo smi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0 };
         g_vk.vkCreateFence(g_vk.dev, &fci, NULL, &fr->fence);
         g_vk.vkCreateSemaphore(g_vk.dev, &smi, NULL, &fr->sem_acq);
-        g_vk.vkCreateSemaphore(g_vk.dev, &smi, NULL, &fr->sem_done);
 
         if (!create_host_buffer(sizeof(Hm2GpuVert) * VK_RING_VBO_VERTS, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &fr->vbo, &fr->vbo_mem, (void **)&fr->vbo_map) ||
-            !create_host_buffer(sizeof(uint16_t) * VK_RING_IBO_IDX, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &fr->ibo, &fr->ibo_mem, (void **)&fr->ibo_map) ||
-            !create_host_buffer((VkDeviceSize)VK_MAX_DRAWS_FRAME * VK_UBO_STRIDE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &fr->ubo, &fr->ubo_mem, (void **)&fr->ubo_map)) {
+            !create_host_buffer(sizeof(uint16_t) * VK_RING_IBO_IDX, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &fr->ibo, &fr->ibo_mem, (void **)&fr->ibo_map)) {
             return false;
         }
     }
@@ -1338,6 +1679,9 @@ static void vk_shutdown_android(void) {
     if (!g_vk.inited) return;
     g_vk.vkDeviceWaitIdle(g_vk.dev);
     save_pipeline_cache();
+    vk_flush_retired(true);
+    free(g_vk.retired);
+    g_vk.retired = NULL; g_vk.retired_cap = 0;
     for (uint32_t i = 0; i < HM2_GPU_MAX_TEX; ++i) {
         if (g_vk.textures[i].img) {
             if (g_vk.textures[i].view) g_vk.vkDestroyImageView(g_vk.dev, g_vk.textures[i].view, NULL);
@@ -1346,15 +1690,14 @@ static void vk_shutdown_android(void) {
         }
     }
     if (g_vk.stg_buf) { g_vk.vkUnmapMemory(g_vk.dev, g_vk.stg_mem); g_vk.vkDestroyBuffer(g_vk.dev, g_vk.stg_buf, NULL); g_vk.vkFreeMemory(g_vk.dev, g_vk.stg_mem, NULL); }
+    if (g_vk.ubo_ring) { g_vk.vkUnmapMemory(g_vk.dev, g_vk.ubo_mem); g_vk.vkDestroyBuffer(g_vk.dev, g_vk.ubo_ring, NULL); g_vk.vkFreeMemory(g_vk.dev, g_vk.ubo_mem, NULL); }
     for (int i = 0; i < g_vk.pso_count; ++i) g_vk.vkDestroyPipeline(g_vk.dev, g_vk.psos[i].pso, NULL);
     for (int f = 0; f < VK_FRAMES_IN_FLIGHT; ++f) {
         VkFrameCtx *fr = &g_vk.frames[f];
         if (fr->vbo) { g_vk.vkUnmapMemory(g_vk.dev, fr->vbo_mem); g_vk.vkDestroyBuffer(g_vk.dev, fr->vbo, NULL); g_vk.vkFreeMemory(g_vk.dev, fr->vbo_mem, NULL); }
         if (fr->ibo) { g_vk.vkUnmapMemory(g_vk.dev, fr->ibo_mem); g_vk.vkDestroyBuffer(g_vk.dev, fr->ibo, NULL); g_vk.vkFreeMemory(g_vk.dev, fr->ibo_mem, NULL); }
-        if (fr->ubo) { g_vk.vkUnmapMemory(g_vk.dev, fr->ubo_mem); g_vk.vkDestroyBuffer(g_vk.dev, fr->ubo, NULL); g_vk.vkFreeMemory(g_vk.dev, fr->ubo_mem, NULL); }
         if (fr->fence) g_vk.vkDestroyFence(g_vk.dev, fr->fence, NULL);
         if (fr->sem_acq) g_vk.vkDestroySemaphore(g_vk.dev, fr->sem_acq, NULL);
-        if (fr->sem_done) g_vk.vkDestroySemaphore(g_vk.dev, fr->sem_done, NULL);
         if (fr->pool) g_vk.vkDestroyCommandPool(g_vk.dev, fr->pool, NULL);
     }
     if (g_vk.xfer_pool) g_vk.vkDestroyCommandPool(g_vk.dev, g_vk.xfer_pool, NULL);
@@ -1369,6 +1712,7 @@ static void vk_shutdown_android(void) {
     if (g_vk.sh_frag_at) g_vk.vkDestroyShaderModule(g_vk.dev, g_vk.sh_frag_at, NULL);
     if (g_vk.pipe_cache) g_vk.vkDestroyPipelineCache(g_vk.dev, g_vk.pipe_cache, NULL);
     for (uint32_t i = 0; i < g_vk.img_count; ++i) {
+        if (g_vk.sem_done[i]) g_vk.vkDestroySemaphore(g_vk.dev, g_vk.sem_done[i], NULL);
         if (g_vk.fbs[i]) g_vk.vkDestroyFramebuffer(g_vk.dev, g_vk.fbs[i], NULL);
         if (g_vk.swap_views[i]) g_vk.vkDestroyImageView(g_vk.dev, g_vk.swap_views[i], NULL);
     }
@@ -1384,19 +1728,75 @@ static void vk_shutdown_android(void) {
     memset(&g_vk, 0, sizeof(g_vk));
 }
 
-static void vk_resize(int fb_w, int fb_h) { (void)fb_w; (void)fb_h; }
+static void vk_resize(int fb_w, int fb_h) {
+    if (!g_vk.inited) return;
+    if (fb_w > 0) g_vk.last_fb_w = fb_w;
+    if (fb_h > 0) g_vk.last_fb_h = fb_h;
+    g_vk.swapchain_dirty = true;
+}
+
+static void vk_on_surface_destroyed(void) {
+    if (!g_vk.inited) return;
+    /* APP_CMD_TERM_WINDOW / surfaceDestroyed: cleanly destroy VkSwapchainKHR + VkSurfaceKHR! */
+    vk_destroy_swapchain_resources(false);
+    if (g_vk.surface) {
+        g_vk.vkDestroySurfaceKHR(g_vk.inst, g_vk.surface, NULL);
+        g_vk.surface = 0;
+    }
+    g_vk.native_win = NULL;
+    g_vk.surface_lost = true;
+}
+
+static bool vk_on_surface_created(void *native_window, int fb_w, int fb_h) {
+    if (!g_vk.inited || !native_window) return false;
+    /* APP_CMD_INIT_WINDOW / surfaceCreated: recreate VkSurfaceKHR + VkSwapchainKHR cleanly! */
+    vk_destroy_swapchain_resources(false);
+    if (g_vk.surface) {
+        g_vk.vkDestroySurfaceKHR(g_vk.inst, g_vk.surface, NULL);
+        g_vk.surface = 0;
+    }
+    g_vk.native_win = native_window;
+    if (fb_w > 0) g_vk.last_fb_w = fb_w;
+    if (fb_h > 0) g_vk.last_fb_h = fb_h;
+
+    VkAndroidSurfaceCreateInfoKHR asci = { VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, NULL, 0, native_window };
+    if (g_vk.vkCreateAndroidSurfaceKHR(g_vk.inst, &asci, NULL, &g_vk.surface) != VK_SUCCESS) {
+        g_vk.surface_lost = true;
+        return false;
+    }
+    if (!vk_create_swapchain_resources(g_vk.last_fb_w, g_vk.last_fb_h)) {
+        g_vk.surface_lost = true;
+        return false;
+    }
+    g_vk.surface_lost = false;
+    return true;
+}
+
 static void vk_set_scale(float s) { (void)s; }
 
 static void vk_clear(uint32_t mask, float r, float g, float b, float a, const Hm2GpuPipelineState *st) {
     (void)a;
-    if (!g_vk.inited) return;
+    if (!g_vk.inited || g_vk.surface_lost || !g_vk.swap) return;
     if (!g_vk.frame_active) {
+        bool partial_scissor = false;
         if (st && st->scissor_enable && st->scissor_w > 0 && st->scissor_h > 0) {
+            int32_t lw = (st->logical_w > 0) ? st->logical_w : (int32_t)g_vk.swap_ext.width;
+            int32_t lh = (st->logical_h > 0) ? st->logical_h : (int32_t)g_vk.swap_ext.height;
+            if (st->scissor_x > 0 || st->scissor_y > 0 || st->scissor_w < lw || st->scissor_h < lh) {
+                partial_scissor = true;
+            }
+        }
+        if (partial_scissor) {
             /* Cutscene scissored clear: keep letterbox bars pure black, then clear scissored rect! */
-            g_vk.clear_col[0] = 0.0f; g_vk.clear_col[1] = 0.0f; g_vk.clear_col[2] = 0.0f; g_vk.clear_col[3] = 1.0f;
+            if (mask & 0x4000u /* GL_COLOR_BUFFER_BIT */) {
+                g_vk.clear_col[0] = 0.0f; g_vk.clear_col[1] = 0.0f; g_vk.clear_col[2] = 0.0f; g_vk.clear_col[3] = 1.0f;
+            }
             if (!vk_begin_frame_if_needed()) return;
         } else {
-            g_vk.clear_col[0] = r; g_vk.clear_col[1] = g; g_vk.clear_col[2] = b; g_vk.clear_col[3] = 1.0f;
+            if (mask & 0x4000u /* GL_COLOR_BUFFER_BIT */) {
+                g_vk.clear_col[0] = r; g_vk.clear_col[1] = g; g_vk.clear_col[2] = b; g_vk.clear_col[3] = 1.0f;
+                g_vk.clear_pending = true;
+            }
             return;
         }
     }
@@ -1424,14 +1824,13 @@ static void vk_clear(uint32_t mask, float r, float g, float b, float a, const Hm
     if (cnt > 0) {
         VkClearRect rect = { { {0, 0}, g_vk.swap_ext }, 0, 1 };
         if (st && st->scissor_enable && st->scissor_w > 0 && st->scissor_h > 0) {
-            int log_w = (st->logical_w > 0) ? st->logical_w : (int)g_vk.swap_ext.width;
-            int log_h = (st->logical_h > 0) ? st->logical_h : (int)g_vk.swap_ext.height;
-            float sx = (log_w > 0) ? ((float)g_vk.swap_ext.width  / (float)log_w) : 1.0f;
-            float sy = (log_h > 0) ? ((float)g_vk.swap_ext.height / (float)log_h) : 1.0f;
-            int32_t sw  = (int32_t)(st->scissor_w * sx + 0.5f);
-            int32_t sh  = (int32_t)(st->scissor_h * sy + 0.5f);
-            int32_t scx = (int32_t)(st->scissor_x * sx + 0.5f);
-            int32_t scy = (int32_t)g_vk.swap_ext.height - ((int32_t)(st->scissor_y * sy + 0.5f) + sh);
+            float rx, ry, rw, rh;
+            vk_transform_gl_rect(st->scissor_x, st->scissor_y, st->scissor_w, st->scissor_h,
+                                 st->logical_w, st->logical_h, true, &rx, &ry, &rw, &rh);
+            int32_t scx = (int32_t)(rx + 0.5f);
+            int32_t scy = (int32_t)(ry + 0.5f);
+            int32_t sw  = (int32_t)(rw + 0.5f);
+            int32_t sh  = (int32_t)(rh + 0.5f);
             if (scx < 0) scx = 0;
             if (scy < 0) scy = 0;
             if (scx + sw > (int32_t)g_vk.swap_ext.width)  sw = (int32_t)g_vk.swap_ext.width  - scx;
@@ -1449,14 +1848,11 @@ static void vk_create_tex(uint32_t id) { (void)id; }
 static void vk_delete_tex(uint32_t id) {
     if (!g_vk.inited || id == 0 || id >= g_vk.white_tex_id) return;
     VkTexObj *t = &g_vk.textures[id];
-    if (!t->used) return;
-    g_vk.vkDeviceWaitIdle(g_vk.dev);
-    if (t->view) g_vk.vkDestroyImageView(g_vk.dev, t->view, NULL);
-    if (t->img)  g_vk.vkDestroyImage(g_vk.dev, t->img, NULL);
-    if (t->mem)  g_vk.vkFreeMemory(g_vk.dev, t->mem, NULL);
-    for (int f = 0; f < VK_FRAMES_IN_FLIGHT; ++f) {
-        if (t->dset[f]) { g_vk.vkFreeDescriptorSets(g_vk.dev, g_vk.dpool, 1, &t->dset[f]); t->dset[f] = 0; }
+    if (!t->used && !t->img) {
+        memset(t, 0, sizeof(*t));
+        return;
     }
+    vk_retire_tex_resources(t);
     memset(t, 0, sizeof(*t));
 }
 
@@ -1467,7 +1863,11 @@ static void vk_upload_tex_sub(uint32_t id, int level, int x, int y, int w, int h
     if (!g_vk.inited || level != 0 || !pixels || id == 0 || id >= g_vk.white_tex_id || w <= 0 || h <= 0) return;
     VkTexObj *t = &g_vk.textures[id];
     if (!t->used || !t->img || x < 0 || y < 0 || x + w > t->w || y + h > t->h) return;
-    g_vk.vkDeviceWaitIdle(g_vk.dev);
+    if (!g_vk.frame_active && t->last_used_seq > g_vk.completed_seq) {
+        g_vk.vkDeviceWaitIdle(g_vk.dev);
+        g_vk.completed_seq = g_vk.submit_seq;
+        vk_flush_retired(false);
+    }
     if (vk_copy_pixels_to_image(t->img, t->layout, x, y, w, h, fmt, pixels)) {
         t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
@@ -1479,14 +1879,9 @@ static void vk_set_tex_params(uint32_t id, uint32_t min_f, uint32_t mag_f, uint3
     uint8_t idx = (uint8_t)((mag_f == 0x2600u ? 0u : 1u)
                           | (ws == 0x812Fu ? 2u : 0u)
                           | (wt == 0x812Fu ? 4u : 0u));
+    /* Zero GPU stalls & zero mid-frame descriptor mutation: each sampler_idx binds its own immutable dset[idx]! */
     t->sampler_set = true;
-    if (t->sampler_idx != idx) {
-        t->sampler_idx = idx;
-        if (t->used && t->view) {
-            g_vk.vkDeviceWaitIdle(g_vk.dev);
-            update_tex_descriptors(id);
-        }
-    }
+    t->sampler_idx = idx;
 }
 
 static void vk_draw(const Hm2GpuDrawCmd *cmd) {
@@ -1495,17 +1890,22 @@ static void vk_draw(const Hm2GpuDrawCmd *cmd) {
 
     VkFrameCtx *fr = &g_vk.frames[g_vk.cur_frame];
     if (fr->ubo_cur >= VK_MAX_DRAWS_FRAME || fr->vbo_cur + cmd->vert_count > VK_RING_VBO_VERTS) return;
+    if (cmd->indices16 && cmd->index_count > 0 && fr->ibo_cur + cmd->index_count > VK_RING_IBO_IDX) return;
+
     VkPipeline pso = get_or_create_pso(cmd);
     if (!pso) return;
 
     uint32_t tid = (cmd->tex_id && cmd->tex_id < g_vk.white_tex_id && g_vk.textures[cmd->tex_id].used)
                    ? cmd->tex_id : g_vk.white_tex_id;
-    VkDescriptorSet dset = g_vk.textures[tid].dset[g_vk.cur_frame];
+    VkTexObj *tex = &g_vk.textures[tid];
+    VkDescriptorSet dset = vk_get_or_alloc_tex_dset(tid, tex->sampler_idx);
     if (!dset) return;
+    tex->last_used_seq = g_vk.submit_seq + 1ULL;
 
     /* Fill dynamic UBO slot with Mali DPU Pre-Rotation pre-multiplied into MVP! */
-    uint32_t ubo_off = fr->ubo_cur * VK_UBO_STRIDE;
-    Hm2VkUboData *u = (Hm2VkUboData *)(fr->ubo_map + ubo_off);
+    uint32_t ubo_slot = g_vk.cur_frame * VK_MAX_DRAWS_FRAME + fr->ubo_cur;
+    uint32_t ubo_off  = ubo_slot * VK_UBO_STRIDE;
+    Hm2VkUboData *u   = (Hm2VkUboData *)(g_vk.ubo_map + ubo_off);
     hm2_simd_mat4_mul(g_vk.prerot_mat, cmd->uniforms->mvp, u->mvp);
     memcpy(u->mv, cmd->uniforms->mv, 64);
     memcpy(u->tex_mat, cmd->uniforms->tex_mat, 64);
@@ -1534,23 +1934,25 @@ static void vk_draw(const Hm2GpuDrawCmd *cmd) {
     fr->vbo_cur += cmd->vert_count;
 
     const Hm2GpuPipelineState *st = cmd->pipe;
-    int log_w = (st->logical_w > 0) ? st->logical_w : (int)g_vk.swap_ext.width;
-    int log_h = (st->logical_h > 0) ? st->logical_h : (int)g_vk.swap_ext.height;
-    float sx = (log_w > 0) ? ((float)g_vk.swap_ext.width  / (float)log_w) : 1.0f;
-    float sy = (log_h > 0) ? ((float)g_vk.swap_ext.height / (float)log_h) : 1.0f;
-    float vpw = (st->vp_w > 0) ? (st->vp_w * sx) : (float)g_vk.swap_ext.width;
-    float vph = (st->vp_h > 0) ? (st->vp_h * sy) : (float)g_vk.swap_ext.height;
-    float vpx = st->vp_x * sx;
-    /* Flip Y from OpenGL bottom-left origin to Vulkan top-left origin */
-    float vpy = (float)g_vk.swap_ext.height - (st->vp_y * sy + vph);
-    if (vpy < 0.0f) vpy = 0.0f;
+    float vpx, vpy, vpw, vph;
+    if (st->vp_w > 0 && st->vp_h > 0) {
+        vk_transform_gl_rect(st->vp_x, st->vp_y, st->vp_w, st->vp_h,
+                             st->logical_w, st->logical_h, false, &vpx, &vpy, &vpw, &vph);
+    } else {
+        vpx = 0.0f; vpy = 0.0f;
+        vpw = (float)g_vk.swap_ext.width;
+        vph = (float)g_vk.swap_ext.height;
+    }
     VkViewport vp = { vpx, vpy, vpw, vph, 0.0f, 1.0f };
     VkRect2D sc = { {0, 0}, g_vk.swap_ext };
     if (st->scissor_enable && st->scissor_w > 0 && st->scissor_h > 0) {
-        int32_t sw = (int32_t)(st->scissor_w * sx + 0.5f);
-        int32_t sh = (int32_t)(st->scissor_h * sy + 0.5f);
-        int32_t scx = (int32_t)(st->scissor_x * sx + 0.5f);
-        int32_t scy = (int32_t)g_vk.swap_ext.height - ((int32_t)(st->scissor_y * sy + 0.5f) + sh);
+        float rx, ry, rw, rh;
+        vk_transform_gl_rect(st->scissor_x, st->scissor_y, st->scissor_w, st->scissor_h,
+                             st->logical_w, st->logical_h, true, &rx, &ry, &rw, &rh);
+        int32_t scx = (int32_t)(rx + 0.5f);
+        int32_t scy = (int32_t)(ry + 0.5f);
+        int32_t sw  = (int32_t)(rw + 0.5f);
+        int32_t sh  = (int32_t)(rh + 0.5f);
         if (scx < 0) scx = 0;
         if (scy < 0) scy = 0;
         if (scx + sw > (int32_t)g_vk.swap_ext.width)  sw = (int32_t)g_vk.swap_ext.width  - scx;
@@ -1568,7 +1970,7 @@ static void vk_draw(const Hm2GpuDrawCmd *cmd) {
     VkDeviceSize voff = (VkDeviceSize)base_v * sizeof(Hm2GpuVert);
     g_vk.vkCmdBindVertexBuffers(fr->cmd, 0, 1, &fr->vbo, &voff);
 
-    if (cmd->indices16 && cmd->index_count > 0 && fr->ibo_cur + cmd->index_count <= VK_RING_IBO_IDX) {
+    if (cmd->indices16 && cmd->index_count > 0) {
         uint32_t base_i = fr->ibo_cur;
         memcpy(fr->ibo_map + (size_t)base_i * sizeof(uint16_t), cmd->indices16, (size_t)cmd->index_count * sizeof(uint16_t));
         fr->ibo_cur += cmd->index_count;
@@ -1580,24 +1982,37 @@ static void vk_draw(const Hm2GpuDrawCmd *cmd) {
 }
 
 static void vk_present(void) {
-    if (!g_vk.inited || !g_vk.frame_active) return;
+    if (!g_vk.inited || g_vk.surface_lost || !g_vk.swap) return;
+    if (!g_vk.frame_active) {
+        /* Present clear-only frames (e.g. black clear after white cutscene flash before level load)! */
+        if (!g_vk.clear_pending) return;
+        if (!vk_begin_frame_if_needed()) return;
+    }
     VkFrameCtx *fr = &g_vk.frames[g_vk.cur_frame];
     g_vk.vkCmdEndRenderPass(fr->cmd);
     g_vk.vkEndCommandBuffer(fr->cmd);
 
+    VkSemaphore sig_sem = g_vk.sem_done[g_vk.cur_img_idx];
     VkFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si = {
-        VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &fr->sem_acq, &wait_stage, 1, &fr->cmd, 1, &fr->sem_done
+        VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 1, &fr->sem_acq, &wait_stage, 1, &fr->cmd, 1, &sig_sem
     };
     g_vk.vkQueueSubmit(g_vk.queue, 1, &si, fr->fence);
+    g_vk.submit_seq++;
+    fr->submitted_seq = g_vk.submit_seq;
 
     VkPresentInfoKHR pi = {
-        VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &fr->sem_done, 1, &g_vk.swap, &g_vk.cur_img_idx, NULL
+        VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &sig_sem, 1, &g_vk.swap, &g_vk.cur_img_idx, NULL
     };
-    g_vk.vkQueuePresentKHR(g_vk.queue, &pi);
+    VkResult pr = g_vk.vkQueuePresentKHR(g_vk.queue, &pi);
 
     g_vk.frame_active = false;
+    g_vk.clear_pending = false;
     g_vk.cur_frame = (g_vk.cur_frame + 1u) % VK_FRAMES_IN_FLIGHT;
+
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || g_vk.swapchain_dirty) {
+        vk_recreate_swapchain();
+    }
 }
 
 static void vk_read_pixels(int x, int y, int w, int h, uint32_t format, uint32_t type, void *pixels) {
@@ -1607,8 +2022,14 @@ static void vk_read_pixels(int x, int y, int w, int h, uint32_t format, uint32_t
 static void vk_trim_memory(Hm2MemPressureLevel level) {
     if (!g_vk.inited) return;
     save_pipeline_cache();
+    if (!g_vk.frame_active) {
+        vk_flush_retired(true);
+    } else {
+        vk_flush_retired(false);
+    }
     if (g_vk.stg_buf && (level >= HM2_MEM_MODERATE)) {
         g_vk.vkQueueWaitIdle(g_vk.queue);
+        g_vk.completed_seq = g_vk.submit_seq;
         g_vk.vkUnmapMemory(g_vk.dev, g_vk.stg_mem);
         g_vk.vkDestroyBuffer(g_vk.dev, g_vk.stg_buf, NULL);
         g_vk.vkFreeMemory(g_vk.dev, g_vk.stg_mem, NULL);
@@ -1626,6 +2047,8 @@ static const Hm2GpuBackend k_vulkan_backend = {
     vk_init_android,
     vk_shutdown_android,
     vk_resize,
+    vk_on_surface_destroyed,
+    vk_on_surface_created,
     vk_set_scale,
     vk_clear,
     vk_create_tex,

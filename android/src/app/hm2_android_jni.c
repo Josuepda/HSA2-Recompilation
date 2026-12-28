@@ -44,6 +44,7 @@ typedef struct AndroidRunArgs {
 
 static pthread_t g_game_thread;
 static volatile bool g_game_running = false;
+static ANativeWindow *g_active_window = NULL;
 
 static void *android_game_thread_main(void *arg) {
     AndroidRunArgs *ra = (AndroidRunArgs *)arg;
@@ -72,6 +73,7 @@ static void *android_game_thread_main(void *arg) {
     snprintf(crash_dir, sizeof(crash_dir), "%s/hm2_crash_logs", ra->root_dir);
     hm2_crash_log_init(crash_dir);
     hm2_crash_log_note("BOOT", ra->api_code[0] ? ra->api_code : "gles32");
+    g_active_window = ra->window;
     hm2_mobile_gpu_configure(ra->window, cfg.render_api, cfg.userdata_dir);
 
     Hm2ValidationReport val;
@@ -104,7 +106,7 @@ static void *android_game_thread_main(void *arg) {
     hm2_crash_log_shutdown();
     hm2_i18n_shutdown(&i18n);
     hm2_vfs_shutdown(&vfs);
-    if (ra->window) ANativeWindow_release(ra->window);
+    if (g_active_window) { ANativeWindow_release(g_active_window); g_active_window = NULL; }
     free(ra);
     g_game_running = false;
     return NULL;
@@ -166,6 +168,30 @@ JNIEXPORT void JNICALL
 Java_pt_josue_hm2recomp_NativeBridge_nativeResize(JNIEnv *env, jclass cls, jint w, jint h) {
     (void)env; (void)cls;
     hm2_android_push_resize(w, h);
+}
+
+JNIEXPORT void JNICALL
+Java_pt_josue_hm2recomp_NativeBridge_nativeSurfaceDestroyed(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    if (!g_game_running) return;
+    hm2_android_push_surface_destroyed();
+    if (g_active_window) {
+        ANativeWindow_release(g_active_window);
+        g_active_window = NULL;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_pt_josue_hm2recomp_NativeBridge_nativeSurfaceCreated(JNIEnv *env, jclass cls, jobject surface, jint w, jint h) {
+    (void)cls;
+    if (!g_game_running || !surface) return;
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
+    if (!win) return;
+    if (g_active_window) ANativeWindow_release(g_active_window);
+    g_active_window = win;
+    ANativeWindow_setBuffersGeometry(win, w > 0 ? w : ANativeWindow_getWidth(win),
+                                     h > 0 ? h : ANativeWindow_getHeight(win), WINDOW_FORMAT_RGBX_8888);
+    hm2_android_push_surface_created(win, w, h);
 }
 
 JNIEXPORT void JNICALL

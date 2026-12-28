@@ -390,6 +390,11 @@ static void bake_cpu_vertex_lighting(Hm2GpuVert *verts, uint32_t count) {
         float me1 = (cm == 4) ? v->g : u->mat_emi[1];
         float me2 = (cm == 4) ? v->b : u->mat_emi[2];
 
+        float ms0 = (cm == 5) ? v->r : u->mat_spec[0];
+        float ms1 = (cm == 5) ? v->g : u->mat_spec[1];
+        float ms2 = (cm == 5) ? v->b : u->mat_spec[2];
+        const bool v_has_spec = (shin > 0.0f) && (has_spec || (cm == 5 && (ms0 + ms1 + ms2) > 0.001f));
+
         float lr = me0 + u->ambient[0] * ma0;
         float lg = me1 + u->ambient[1] * ma1;
         float lb = me2 + u->ambient[2] * ma2;
@@ -420,16 +425,16 @@ static void bake_cpu_vertex_lighting(Hm2GpuVert *verts, uint32_t count) {
             float cr = u->light_amb[i][0] * ma0 + u->light_dif[i][0] * md0 * ndl;
             float cg = u->light_amb[i][1] * ma1 + u->light_dif[i][1] * md1 * ndl;
             float cb = u->light_amb[i][2] * ma2 + u->light_dif[i][2] * md2 * ndl;
-            if (ndl > 0.0f && has_spec) {
+            if (ndl > 0.0f && v_has_spec) {
                 float hx = lx, hy = ly, hz = lz + 1.0f;
                 float hl = sqrtf(hx * hx + hy * hy + hz * hz);
                 if (hl > 0.0001f) {
                     float ndh = (nx * hx + ny * hy + nz * hz) / hl;
                     if (ndh > 0.0f) {
                         float sp = powf(ndh, shin);
-                        cr += u->light_spec[i][0] * u->mat_spec[0] * sp;
-                        cg += u->light_spec[i][1] * u->mat_spec[1] * sp;
-                        cb += u->light_spec[i][2] * u->mat_spec[2] * sp;
+                        cr += u->light_spec[i][0] * ms0 * sp;
+                        cg += u->light_spec[i][1] * ms1 * sp;
+                        cb += u->light_spec[i][2] * ms2 * sp;
                     }
                 }
             }
@@ -465,6 +470,23 @@ void hm2_mobile_gpu_configure(void *native_window, Hm2RenderApi preferred_api, c
         snprintf(g_cfg_cache_dir, sizeof(g_cfg_cache_dir), "%s", cache_dir);
     } else {
         g_cfg_cache_dir[0] = '\0';
+    }
+}
+
+void hm2_mobile_gpu_on_surface_destroyed(void) {
+    if (g_gl1.initialized) {
+        FLUSH_IMM();
+        if (g_gl1.bk && g_gl1.bk->on_surface_destroyed) {
+            g_gl1.bk->on_surface_destroyed();
+        }
+    }
+    g_cfg_window = NULL;
+}
+
+void hm2_mobile_gpu_on_surface_created(void *native_window, int fb_w, int fb_h) {
+    g_cfg_window = native_window;
+    if (g_gl1.initialized && g_gl1.bk && g_gl1.bk->on_surface_created) {
+        g_gl1.bk->on_surface_created(native_window, fb_w, fb_h);
     }
 }
 
@@ -1727,7 +1749,7 @@ void hm2_gl1_draw_pixels(int32_t width, int32_t height, uint32_t format, uint32_
     float save_mv[16], save_proj[16];
     memcpy(save_mv, g_gl1.mv, 64); memcpy(save_proj, g_gl1.proj, 64);
     bool st = g_gl1.tex2d_enabled, sf = g_gl1.fog_enabled, sl = g_gl1.lighting, sa = g_gl1.alpha_test;
-    bool sd = g_gl1.pipe.depth_test;
+    bool sd = g_gl1.pipe.depth_test, sc = g_gl1.pipe.cull_enable;
     uint32_t sb = g_gl1.bound_tex2d;
 
     mat4_ident(g_gl1.mv); mat4_ident(g_gl1.proj);
@@ -1735,7 +1757,7 @@ void hm2_gl1_draw_pixels(int32_t width, int32_t height, uint32_t format, uint32_
     g_gl1.proj[12] = -1.0f; g_gl1.proj[13] = -1.0f;
     g_gl1.dirty_mvp = g_gl1.dirty_state = g_gl1.dirty_fog = true;
     g_gl1.tex2d_enabled = true; g_gl1.fog_enabled = false; g_gl1.lighting = false; g_gl1.alpha_test = false;
-    g_gl1.pipe.depth_test = false;
+    g_gl1.pipe.depth_test = false; g_gl1.pipe.cull_enable = false;
     g_gl1.bound_tex2d = g_gl1.drawpixels_tex;
 
     float x0 = (float)g_gl1.raster_x, y0 = (float)g_gl1.raster_y;
@@ -1751,7 +1773,7 @@ void hm2_gl1_draw_pixels(int32_t width, int32_t height, uint32_t format, uint32_
     memcpy(g_gl1.mv, save_mv, 64); memcpy(g_gl1.proj, save_proj, 64);
     g_gl1.dirty_mvp = g_gl1.dirty_state = g_gl1.dirty_fog = true;
     g_gl1.tex2d_enabled = st; g_gl1.fog_enabled = sf; g_gl1.lighting = sl; g_gl1.alpha_test = sa;
-    g_gl1.pipe.depth_test = sd;
+    g_gl1.pipe.depth_test = sd; g_gl1.pipe.cull_enable = sc;
     g_gl1.bound_tex2d = sb;
 }
 
