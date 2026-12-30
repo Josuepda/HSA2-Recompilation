@@ -16,9 +16,13 @@
 #include "hm2/hm2_gl1_webgl2.h"
 #include "hm2/hm2_dsound_webaudio.h"
 #include "hm2/hm2_gfx.h"
+#include "hm2/hm2_mod_api.h"
 #include <emscripten/emscripten.h>
 #include <emscripten/html5.h>
 #include <ctype.h>
+#ifdef HM2_WASM_MODS_DLOPEN
+#include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -679,7 +683,12 @@ static void hm2_js_init_input_shared(
 #endif
 }
 
+static bool wasm_mods_on_key_event(uint8_t dik, bool down, uint32_t ascii);
+static bool wasm_mods_on_mouse_event(int x, int y, int button, bool down);
+static bool wasm_mods_should_suppress_dik(uint8_t dik);
+
 static void pump_js_input(void) {
+    static uint8_t s_prev_mbtns[3] = {0, 0, 0};
     g_mouse_dx += __atomic_exchange_n(&g_shared_inp.i32[0], 0, __ATOMIC_ACQ_REL);
     g_mouse_dy += __atomic_exchange_n(&g_shared_inp.i32[1], 0, __ATOMIC_ACQ_REL);
     g_mouse_dz += __atomic_exchange_n(&g_shared_inp.i32[2], 0, __ATOMIC_ACQ_REL);
@@ -687,6 +696,14 @@ static void pump_js_input(void) {
     g_mouse_y   = __atomic_load_n(&g_shared_inp.i32[4], __ATOMIC_ACQUIRE);
     for (int i = 0; i < 8; ++i) {
         g_mouse_btns[i] = (uint8_t)__atomic_load_n(&g_shared_inp.btns[i], __ATOMIC_RELAXED);
+    }
+    for (int b = 0; b < 3; ++b) {
+        bool now_dn  = (g_mouse_btns[b] & 0x80u) != 0;
+        bool prev_dn = (s_prev_mbtns[b] & 0x80u) != 0;
+        if (now_dn != prev_dn) {
+            s_prev_mbtns[b] = g_mouse_btns[b];
+            wasm_mods_on_mouse_event(g_mouse_x, g_mouse_y, b, now_dn);
+        }
     }
 
     int32_t kr = __atomic_load_n(&g_shared_inp.key_rw[0], __ATOMIC_RELAXED);
@@ -701,7 +718,10 @@ static void pump_js_input(void) {
 
         uint8_t dik = dom_code_to_dik(code);
         if (dik) {
-            push_dik_event(dik, down != 0);
+            bool consumed = wasm_mods_on_key_event(dik, down != 0, 0u);
+            if (!consumed && !wasm_mods_should_suppress_dik(dik)) {
+                push_dik_event(dik, down != 0);
+            }
             if (down && dik == 0x42 /* F8 */ && g_main_cpu && g_main_cpu->cfg && g_main_cpu->i18n) {
                 Hm2LangId nxt = (Hm2LangId)((g_main_cpu->cfg->language + 1) % HM2_LANG_COUNT);
                 g_main_cpu->cfg->language = nxt;
@@ -1695,9 +1715,333 @@ void hm2_pump_audio_and_threads(void) {
 }
 
 /* ============================================================================
+ * WebAssembly Mod Plugin SDK v2.0 (100% ABI-Compatible with Windows & Linux!)
+ * ============================================================================ */
+typedef struct WasmLoadedModPlugin {
+    void           *dl_handle;
+    Hm2ModCallbacks cb;
+} WasmLoadedModPlugin;
+
+static WasmLoadedModPlugin g_mod_plugins[HM2_MAX_MODS];
+static int                 g_mod_plugin_count   = 0;
+static uint32_t            g_mod_tp_scratch_va  = 0u;
+static uint32_t            g_mod_last_player_va = 0u;
+static float               g_mod_frame_dt       = 0.0166f;
+static char                g_active_scene[64]   = "MainMenu";
+static bool                g_save_blocked       = false;
+
+static bool wmod_register_fn_hook(uint32_t fn_va, Hm2ModHookFn hook, void *ud) {
+    return hm2_mod_register_fn_hook(fn_va, hook, ud);
+}
+static bool wmod_unregister_fn_hook(uint32_t fn_va) {
+    return hm2_mod_unregister_fn_hook(fn_va);
+}
+static void wmod_call_original_fn(void *cpu, uint32_t fn_va) {
+    hm2_mod_call_original_fn((Hm2CpuState *)cpu, fn_va);
+}
+static bool wmod_patch_memory(uint32_t va, const void *bytes, uint32_t len) {
+    return hm2_mod_patch_memory(g_main_cpu, va, bytes, len);
+}
+static void wmod_revert_memory_patches(void) {
+    if (g_main_cpu) hm2_mod_revert_all_patches(g_main_cpu->mem_base);
+}
+static uint32_t wmod_arena_alloc(void *cpu, uint32_t sz) {
+    return hm2_rt_arena_alloc((Hm2CpuState *)cpu, sz);
+}
+static uint32_t wmod_invoke_thiscall(void *cpu, uint32_t fn_va, uint32_t this_va, int argc, const uint32_t *args) {
+    return hm2_rt_invoke_thiscall((Hm2CpuState *)cpu, fn_va, this_va, argc, args);
+}
+static uint32_t wmod_invoke_stdcall(void *cpu, uint32_t fn_va, int argc, const uint32_t *args) {
+    return hm2_rt_invoke_thiscall((Hm2CpuState *)cpu, fn_va, 0u, argc, args);
+}
+static HWND wmod_get_hwnd(void) { return NULL; }
+static void wmod_set_title(const char *t) { (void)t; }
+static void wmod_get_fb_size(int *ow, int *oh) { if (ow) *ow = g_fb_w; if (oh) *oh = g_fb_h; }
+
+static uint32_t wmod_geom_get_matpos(const uint8_t *mem, uint32_t zgeom_va) {
+    if (!mem || zgeom_va < 0x10000u) return 0u;
+    uint32_t base = *(const uint32_t *)(mem + zgeom_va + 0x08u);
+    return (base >= 0x10000u) ? base : 0u;
+}
+static void wmod_geom_world_pos(const uint8_t *mem, uint32_t matpos_va, float out[3]) {
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    uint32_t node = matpos_va;
+    for (int g = 0; node >= 0x10000u && g < 32; ++g) {
+        const float *m = (const float *)(mem + node);
+        float nx = vx * m[6] + vy * m[3] + vz * m[0] + m[9];
+        float ny = vx * m[7] + vy * m[4] + vz * m[1] + m[10];
+        float nz = vx * m[8] + vy * m[5] + vz * m[2] + m[11];
+        vx = nx; vy = ny; vz = nz;
+        node = *(const uint32_t *)(mem + node + 0x50u);
+    }
+    out[0] = vx; out[1] = vy; out[2] = vz;
+}
+static void wmod_geom_world_dir(const uint8_t *mem, uint32_t matpos_va, float ix, float iy, float iz, float out[3]) {
+    float vx = ix, vy = iy, vz = iz;
+    uint32_t node = matpos_va;
+    for (int g = 0; node >= 0x10000u && g < 32; ++g) {
+        const float *m = (const float *)(mem + node);
+        float nx = vx * m[6] + vy * m[3] + vz * m[0];
+        float ny = vx * m[7] + vy * m[4] + vz * m[1];
+        float nz = vx * m[8] + vy * m[5] + vz * m[2];
+        vx = nx; vy = ny; vz = nz;
+        node = *(const uint32_t *)(mem + node + 0x50u);
+    }
+    float len = sqrtf(vx * vx + vy * vy + vz * vz);
+    if (len > 1e-5f) { vx /= len; vy /= len; vz /= len; }
+    out[0] = vx; out[1] = vy; out[2] = vz;
+}
+static bool wmod_get_camera_pose(void *cpu_ptr, float out_pos[3], float out_fwd[3], float out_right[3]) {
+    Hm2CpuState *cpu = (Hm2CpuState *)cpu_ptr;
+    if (!cpu || !cpu->mem_base) return false;
+    const uint8_t *mem = cpu->mem_base;
+    uint32_t sys_ptr_va = hm2_rt_get_sys_interface_ptr_va();
+    uint32_t fn_get_geom_ref = hm2_rt_get_geom_by_ref_fn_va();
+    if (sys_ptr_va < 0x10000u || fn_get_geom_ref < 0x00400000u) return false;
+    uint32_t sys_if = *(const uint32_t *)(mem + sys_ptr_va);
+    if (sys_if < 0x10000u) return false;
+    uint32_t cam_mgr = *(const uint32_t *)(mem + sys_if + 0x170Cu);
+    uint32_t eng_db  = *(const uint32_t *)(mem + sys_if + 0x98u);
+    if (cam_mgr < 0x10000u || eng_db < 0x10000u) return false;
+    uint32_t eng_db_inner = *(const uint32_t *)(mem + eng_db + 4u);
+    if (eng_db_inner < 0x10000u) return false;
+    uint32_t cm_vtbl    = *(const uint32_t *)(mem + cam_mgr);
+    uint32_t fn_get_cam = *(const uint32_t *)(mem + cm_vtbl + 0x84u);
+    if (fn_get_cam < 0x00400000u) return false;
+    uint32_t zarg = 0u;
+    uint32_t cam_ref = hm2_rt_invoke_thiscall(cpu, fn_get_cam, cam_mgr, 1, &zarg);
+    if (!cam_ref) return false;
+    uint32_t cam_geom = hm2_rt_invoke_thiscall(cpu, fn_get_geom_ref, eng_db_inner, 1, &cam_ref);
+    uint32_t cbase = wmod_geom_get_matpos(mem, cam_geom);
+    if (!cbase) return false;
+    if (out_pos)   wmod_geom_world_pos(mem, cbase, out_pos);
+    if (out_fwd)   wmod_geom_world_dir(mem, cbase, 0.0f, 0.0f, 1.0f, out_fwd);
+    if (out_right) wmod_geom_world_dir(mem, cbase, 1.0f, 0.0f, 0.0f, out_right);
+    return true;
+}
+static bool wmod_get_player_pos(void *cpu_ptr, uint32_t zplayer_va, float out_pos[3]) {
+    Hm2CpuState *cpu = (Hm2CpuState *)cpu_ptr;
+    if (!cpu || !cpu->mem_base || zplayer_va < 0x10000u || !out_pos) return false;
+    const uint8_t *mem = cpu->mem_base;
+    uint32_t vtbl = *(const uint32_t *)(mem + zplayer_va);
+    if (vtbl < 0x00400000u || vtbl >= 0x00700000u) return false;
+    uint32_t fn_get_geom = *(const uint32_t *)(mem + vtbl + 0x24u);
+    if (fn_get_geom < 0x00400000u) return false;
+    uint32_t pgeom = hm2_rt_invoke_thiscall(cpu, fn_get_geom, zplayer_va, 0, NULL);
+    uint32_t pbase = wmod_geom_get_matpos(mem, pgeom);
+    if (!pbase) return false;
+    wmod_geom_world_pos(mem, pbase, out_pos);
+    return true;
+}
+static bool wmod_teleport_player(void *cpu_ptr, uint32_t zplayer_va, const float pos[3], const float mat3_opt[9]) {
+    Hm2CpuState *cpu = (Hm2CpuState *)cpu_ptr;
+    if (!cpu || !cpu->mem_base || zplayer_va < 0x10000u || !pos) return false;
+    uint8_t *mem = cpu->mem_base;
+    uint32_t vtbl = *(const uint32_t *)(mem + zplayer_va);
+    if (vtbl < 0x00400000u || vtbl >= 0x00700000u) return false;
+    uint32_t fn_get_geom = *(const uint32_t *)(mem + vtbl + 0x24u);
+    uint32_t fn_teleport = *(const uint32_t *)(mem + vtbl + 0x34Cu);
+    if (fn_get_geom < 0x00400000u || fn_teleport < 0x00400000u) return false;
+    if (!g_mod_tp_scratch_va) g_mod_tp_scratch_va = hm2_rt_arena_alloc(cpu, 64);
+    if (!g_mod_tp_scratch_va) return false;
+    float pmat[9] = { 0,0,1, 0,1,0, 1,0,0 };
+    if (mat3_opt) memcpy(pmat, mat3_opt, 36);
+    memcpy(mem + g_mod_tp_scratch_va, pmat, 36);
+    memcpy(mem + g_mod_tp_scratch_va + 36u, pos, 12);
+    uint32_t targs[2] = { g_mod_tp_scratch_va, g_mod_tp_scratch_va + 36u };
+    hm2_rt_invoke_thiscall(cpu, fn_teleport, zplayer_va, 2, targs);
+    return true;
+}
+static void wmod_get_mouse_delta(int32_t *dx, int32_t *dy, int32_t *dz) {
+    if (dx) *dx = g_mouse_dx;
+    if (dy) *dy = g_mouse_dy;
+    if (dz) *dz = g_mouse_dz;
+}
+static uint32_t wmod_get_sys_if(void) {
+    if (!g_main_cpu || !g_main_cpu->mem_base) return 0u;
+    uint32_t sp = hm2_rt_get_sys_interface_ptr_va();
+    return (sp >= 0x10000u) ? *(const uint32_t *)(g_main_cpu->mem_base + sp) : 0u;
+}
+static uint32_t wmod_get_last_player(void) { return g_mod_last_player_va; }
+static float    wmod_get_frame_dt(void)    { return g_mod_frame_dt; }
+static int      wmod_get_language(void)    { return (g_main_cpu && g_main_cpu->cfg) ? (int)g_main_cpu->cfg->language : 0; }
+static void     wmod_get_mouse_pos(int *ox, int *oy, uint8_t *obtns) {
+    if (ox) *ox = g_mouse_x;
+    if (oy) *oy = g_mouse_y;
+    if (obtns) {
+        uint8_t mask = 0;
+        if (g_mouse_btns[0] & 0x80u) mask |= 1u;
+        if (g_mouse_btns[1] & 0x80u) mask |= 2u;
+        if (g_mouse_btns[2] & 0x80u) mask |= 4u;
+        *obtns = mask;
+    }
+}
+static bool        wmod_is_key_down(uint8_t dik) { return (g_dik_state[dik] & 0x80u) != 0; }
+static void        wmod_inject_key(uint8_t dik, bool down) { if (dik) push_dik_event(dik, down); }
+static const char *wmod_get_active_scene(void) { return g_active_scene; }
+static void        wmod_set_save_blocked(bool b) { g_save_blocked = b; }
+static void        wmod_draw_3d_avatar(const float pos[3], float yaw_rad, uint32_t flags, const char *lbl, float hp) {
+    (void)hp;
+    hm2_gl1_mod_queue_avatar_3d(pos, yaw_rad, flags, lbl);
+}
+static void        wmod_draw_3d_item(const float pos[3], uint32_t item_type, const char *lbl) {
+    hm2_gl1_mod_queue_item_3d(pos, item_type, lbl);
+}
+
+static bool wasm_mods_on_key_event(uint8_t dik, bool down, uint32_t ascii) {
+    for (int i = 0; i < g_mod_plugin_count; ++i) {
+        if (g_mod_plugins[i].cb.on_key_event && g_mod_plugins[i].cb.on_key_event(dik, down, ascii)) {
+            return true;
+        }
+    }
+    return false;
+}
+static bool wasm_mods_on_mouse_event(int x, int y, int button, bool down) {
+    for (int i = 0; i < g_mod_plugin_count; ++i) {
+        if (g_mod_plugins[i].cb.on_mouse_event && g_mod_plugins[i].cb.on_mouse_event(x, y, button, down)) {
+            return true;
+        }
+    }
+    return false;
+}
+static bool wasm_mods_should_suppress_dik(uint8_t dik) {
+    for (int i = 0; i < g_mod_plugin_count; ++i) {
+        if (g_mod_plugins[i].cb.should_suppress_dik && g_mod_plugins[i].cb.should_suppress_dik(dik)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void load_enabled_wasm_mod_plugins(Hm2CpuState *cpu) {
+    g_mod_plugin_count = 0;
+    if (!cpu || !cpu->cfg) return;
+
+    Hm2ModHostApi api;
+    memset(&api, 0, sizeof(api));
+    api.api_version           = HM2_MOD_API_VERSION;
+    api.mem_base              = cpu->mem_base;
+    api.arena_alloc           = wmod_arena_alloc;
+    api.invoke_thiscall       = wmod_invoke_thiscall;
+    api.invoke_stdcall        = wmod_invoke_stdcall;
+    api.get_hwnd              = wmod_get_hwnd;
+    api.set_window_title      = wmod_set_title;
+    api.host_struct_size      = (uint32_t)sizeof(Hm2ModHostApi);
+    api.hud_draw_rect         = hm2_gl1_mod_queue_rect;
+    api.hud_draw_text         = hm2_gl1_mod_queue_text;
+    api.get_framebuffer_size  = wmod_get_fb_size;
+    api.get_camera_pose       = wmod_get_camera_pose;
+    api.get_player_pos        = wmod_get_player_pos;
+    api.teleport_player       = wmod_teleport_player;
+    api.get_mouse_delta       = wmod_get_mouse_delta;
+    api.get_sys_interface_va  = wmod_get_sys_if;
+    api.get_last_player_va    = wmod_get_last_player;
+    api.get_frame_dt          = wmod_get_frame_dt;
+    api.get_language          = wmod_get_language;
+    api.get_mouse_pos         = wmod_get_mouse_pos;
+    api.is_key_down           = wmod_is_key_down;
+    api.inject_key            = wmod_inject_key;
+    api.get_active_scene      = wmod_get_active_scene;
+    api.set_save_blocked      = wmod_set_save_blocked;
+    api.hud_draw_3d_avatar    = wmod_draw_3d_avatar;
+    api.hud_draw_3d_item      = wmod_draw_3d_item;
+    api.register_fn_hook      = wmod_register_fn_hook;
+    api.unregister_fn_hook    = wmod_unregister_fn_hook;
+    api.call_original_fn      = wmod_call_original_fn;
+    api.patch_memory          = wmod_patch_memory;
+    api.revert_memory_patches = wmod_revert_memory_patches;
+    api.hud_draw_text_styled  = hm2_gl1_mod_queue_text_styled;
+
+    hm2_mod_hooks_reset();
+
+    for (int i = 0; i < cpu->cfg->mod_count && g_mod_plugin_count < HM2_MAX_MODS; ++i) {
+        const Hm2ModEntry *m = &cpu->cfg->mods[i];
+        if (!m->enabled) continue;
+
+        char wasm_name[128];
+        if (m->plugin[0]) {
+            snprintf(wasm_name, sizeof(wasm_name), "%s", m->plugin);
+            size_t len = strlen(wasm_name);
+            if (len > 4 && (hm2_stricmp(wasm_name + len - 4, ".dll") == 0)) {
+                snprintf(wasm_name + len - 4, sizeof(wasm_name) - (len - 4), ".wasm");
+            } else if (len > 3 && (hm2_stricmp(wasm_name + len - 3, ".so") == 0)) {
+                snprintf(wasm_name + len - 3, sizeof(wasm_name) - (len - 3), ".wasm");
+            }
+        } else {
+            snprintf(wasm_name, sizeof(wasm_name), "%s.wasm", m->id);
+        }
+
+        char wasm_path[HM2_MAX_PATH];
+        snprintf(wasm_path, sizeof(wasm_path), "%s/%s/%s", cpu->cfg->mods_dir, m->id, wasm_name);
+        if (!hm2_path_exists(wasm_path)) continue;
+
+#ifdef HM2_WASM_MODS_DLOPEN
+        void *h = dlopen(wasm_path, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            fprintf(stderr, "[HM2 MODS] Failed to load WASM plugin %s: %s\n", wasm_path, dlerror());
+            continue;
+        }
+        PFN_hm2_mod_init init_fn = (PFN_hm2_mod_init)dlsym(h, "hm2_mod_init");
+        if (!init_fn) {
+            fprintf(stderr, "[HM2 MODS] Missing hm2_mod_init export in %s\n", wasm_path);
+            dlclose(h);
+            continue;
+        }
+        Hm2ModCallbacks cb;
+        memset(&cb, 0, sizeof(cb));
+        if (init_fn(&api, &cb)) {
+            g_mod_plugins[g_mod_plugin_count].dl_handle = h;
+            g_mod_plugins[g_mod_plugin_count].cb        = cb;
+            g_mod_plugin_count++;
+            printf("[HM2 MODS] Loaded WebAssembly plugin: %s\n", wasm_path);
+        } else {
+            dlclose(h);
+        }
+#else
+        (void)api;
+        printf("[HM2 MODS] Found %s (rebuild with MAIN_MODULE=2 / build_wasm.sh to enable native .wasm plugins; VFS/locale overrides remain active)\n", wasm_path);
+#endif
+    }
+}
+
+static void unload_wasm_mod_plugins(void) {
+    for (int i = 0; i < g_mod_plugin_count; ++i) {
+        if (g_mod_plugins[i].cb.on_shutdown) g_mod_plugins[i].cb.on_shutdown();
+#ifdef HM2_WASM_MODS_DLOPEN
+        if (g_mod_plugins[i].dl_handle) dlclose(g_mod_plugins[i].dl_handle);
+#endif
+    }
+    if (g_main_cpu) hm2_mod_revert_all_patches(g_main_cpu->mem_base);
+    hm2_mod_hooks_reset();
+    g_mod_plugin_count = 0;
+}
+
+static void wasm_mods_collect_frame_overlays(Hm2CpuState *cpu) {
+    for (int i = 0; i < g_mod_plugin_count; ++i) {
+        if (g_mod_plugins[i].cb.on_frame_present) {
+            g_mod_plugins[i].cb.on_frame_present(cpu, g_fb_w, g_fb_h);
+        }
+    }
+}
+
+/* ============================================================================
  * Bridge Lifecycle & SwapBuffers
  * ============================================================================ */
-void hm2_mods_on_player_update(Hm2CpuState *cpu) { (void)cpu; }
+void hm2_mods_on_player_update(Hm2CpuState *cpu) {
+    static bool s_in_hook = false;
+    if (s_in_hook || g_mod_plugin_count <= 0 || !cpu) return;
+    uint32_t zplayer = cpu->ecx;
+    if (zplayer < 0x10000u) return;
+    g_mod_last_player_va = zplayer;
+    s_in_hook = true;
+    for (int i = 0; i < g_mod_plugin_count; ++i) {
+        if (g_mod_plugins[i].cb.on_player_update)    g_mod_plugins[i].cb.on_player_update(cpu, zplayer);
+        if (g_mod_plugins[i].cb.on_camera_update)    g_mod_plugins[i].cb.on_camera_update(cpu, zplayer, g_mod_frame_dt);
+        if (g_mod_plugins[i].cb.on_inventory_update) g_mod_plugins[i].cb.on_inventory_update(cpu, zplayer);
+        if (g_mod_plugins[i].cb.on_physics_update)   g_mod_plugins[i].cb.on_physics_update(cpu, zplayer, g_mod_frame_dt);
+    }
+    s_in_hook = false;
+}
 
 void hm2_win32_bridge_init(Hm2CpuState *cpu) {
     g_main_cpu = cpu;
@@ -1737,9 +2081,11 @@ void hm2_win32_bridge_init(Hm2CpuState *cpu) {
     hm2_js_init_input_shared(g_shared_inp.i32, g_shared_inp.btns, &g_shared_inp.vsync_seq,
                              g_shared_inp.key_rw, g_shared_inp.key_down, &g_shared_inp.key_code[0][0],
                              g_shared_inp.dim_rw, g_shared_inp.dim_ofs, g_shared_inp.dim_data);
+    load_enabled_wasm_mod_plugins(cpu);
 }
 
 void hm2_win32_bridge_shutdown(void) {
+    unload_wasm_mod_plugins();
 #if HM2_HAVE_PTHREADS
     pthread_mutex_lock(&g_ev_mtx);
     g_bridge_shutting_down = true;
@@ -1875,6 +2221,14 @@ EM_ASYNC_JS(void, hm2_js_yield_raf, (void), {
 #endif
 
 static __attribute__((noinline)) void handle_swap_buffers(Hm2CpuState *c) {
+    static double s_prev_mod_ms = 0.0;
+    double cur_mod_ms = emscripten_get_now();
+    if (s_prev_mod_ms > 0.0) {
+        double dt_s = (cur_mod_ms - s_prev_mod_ms) * 0.001;
+        if (dt_s > 0.0005 && dt_s < 0.25) g_mod_frame_dt = (float)dt_s;
+    }
+    s_prev_mod_ms = cur_mod_ms;
+    wasm_mods_collect_frame_overlays(c);
     hm2_gl1_commit_frame();
     g_frames_swapped++;
     hm2_gl1_clear_front_dirty();

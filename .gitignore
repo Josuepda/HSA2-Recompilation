@@ -15,7 +15,6 @@ streams.wav
 build/
 build_linux/
 build_wasm/
-build_wasm_mobile/
 build_android_arm64/
 .gradle/
 **/.cxx/

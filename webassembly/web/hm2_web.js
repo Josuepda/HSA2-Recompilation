@@ -593,9 +593,13 @@
       "[paths]",
       "game_dir = /hm2/game_files",
       "locales_dir = /hm2/locales",
+      "mods_dir = /hm2/mods",
       ""
-    ].join("\n");
-    FS.writeFile("/hm2/user_data/hm2_config.ini", ini);
+    ];
+    if (window.HM2Mods && typeof window.HM2Mods.getConfigIniLines === "function") {
+      ini.push(...window.HM2Mods.getConfigIniLines());
+    }
+    FS.writeFile("/hm2/user_data/hm2_config.ini", ini.join("\n"));
   }
 
   /* ==========================================================================
@@ -859,8 +863,12 @@
           await new Promise((res) => FS.syncfs(true, () => res()));
         } catch (_) {}
 
-        logMsg("[FS] Montando traduções e arquivos do jogo...");
+        logMsg("[FS] Montando traduções, mods e arquivos do jogo...");
         await mountLocales(FS);
+        if (window.HM2Mods && typeof window.HM2Mods.mountMods === "function") {
+          const mCount = await window.HM2Mods.mountMods(FS);
+          if (mCount > 0) logMsg(`[MODS] ${mCount} mod(s) montado(s) em /hm2/mods/`);
+        }
         await mountGameFiles(FS);
         writeConfigIni(FS);
 

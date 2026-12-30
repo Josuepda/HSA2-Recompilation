@@ -14,7 +14,7 @@ Este documento lista todas as bibliotecas, APIs, bases de dados e padrões **ope
 - **Como foi integrada / adaptada:**
   - **Linux (`src/common/hm2_gamepad.c`):** Carregada em tempo de execução via `SDL_GameControllerAddMapping()` (além da base interna do SDL2) a partir de `third_party/sdl_gamecontrollerdb/gamecontrollerdb.txt` quando presente, oferecendo suporte imediato a controles Xbox, DualShock 3/4, DualSense, 8BitDo, Logitech, Nintendo Switch Pro e HID genéricos.
   - **Windows (`src/common/hm2_gamepad.c`):** Regras de identificação de `Vendor ID` (`0x045E` Microsoft Xbox, `0x054C` Sony PlayStation) e normalização de layout de botões/eixos de controles DualShock 4, DualSense e DirectInput/HID genéricos quando não estão em modo XInput.
-  - **WebAssembly (`web/hm2_gamepad.js` e `web_mobile/hm2_gamepad.js`):** Tabelas de detecção por Vendor ID / nome e normalização de eixos/botões para controles que não expõem `mapping: "standard"` no navegador.
+  - **WebAssembly (`web/hm2_gamepad.js`):** Tabelas de detecção por Vendor ID / nome e normalização de eixos/botões para controles que não expõem `mapping: "standard"` no navegador.
 
 ---
 
@@ -43,7 +43,7 @@ Este documento lista todas as bibliotecas, APIs, bases de dados e padrões **ope
 - **Autores / Editores da Especificação:** Ted Mielczarek, Scott Graham, Steve Agoston, Matt Reynolds (W3C Web Applications Working Group)
 - **Especificação Oficial:** https://w3c.github.io/gamepad/
 - **Licença:** `W3C Software and Document Notice and License`
-- **Plataforma utilizada:** WebAssembly (`web/hm2_gamepad.js` e `web_mobile/hm2_gamepad.js`)
+- **Plataforma utilizada:** WebAssembly (`web/hm2_gamepad.js`)
 - **Como foi integrada:**
   - Monitoramento de hot-plug (`gamepadconnected` / `gamepaddisconnected`) e leitura contínua a 60 Hz (`navigator.getGamepads()`), traduzindo analógicos, gatilhos e os 16 botões remapeáveis em eventos de teclado e mouse diretamente para o runtime WebAssembly.
 
@@ -53,7 +53,7 @@ Este documento lista todas as bibliotecas, APIs, bases de dados e padrões **ope
 - **Autores:**
   - **gamecontroller.js:** Alvaro Montoro (`alvaromontoro`) — https://github.com/alvaromontoro/gamecontroller.js (`MIT License`)
   - **joypad.js:** Arshdeep Singh (`Arshdeep`) — https://github.com/Arshdeep/joypad.js (`MIT License`)
-- **Plataforma utilizada:** WebAssembly (`web/hm2_gamepad.js` e `web_mobile/hm2_gamepad.js`)
+- **Plataforma utilizada:** WebAssembly (`web/hm2_gamepad.js`)
 - **Como foram adaptados:**
   - Padrões de normalização de *deadzone* radial, curva quadrática de aceleração para mira de câmera no analógico direito, histerese de gatilhos analógicos (`LT`/`RT` / `L2`/`R2`) e persistência de remapeamento em `localStorage`.
 

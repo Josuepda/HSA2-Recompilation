@@ -78,6 +78,7 @@
 
         <div class="launch-row">
           <button id="btn-toggle-launcher-log" type="button" class="btn small ghost">Log</button>
+          <button id="btn-mods-cfg" type="button" class="btn small"><span id="mods-launcher-badge">Mods</span></button>
           <button id="btn-gamepad-cfg" type="button" class="btn small"><span id="gp-launcher-badge">Controle</span></button>
           <button id="btn-launch" type="button" class="btn accent" disabled>JOGAR</button>
         </div>
@@ -169,7 +170,26 @@
     </div>
   </div>
 
+  <div id="mods-modal" class="gp-modal hidden" role="dialog" aria-modal="true" aria-label="Gerenciador de Mods">
+    <div class="gp-modal-card">
+      <div class="gp-modal-header">
+        <h2>Mods (Compatível com Windows / Linux / WASM)</h2>
+        <button id="mods-btn-close" type="button" class="btn small ghost">Fechar</button>
+      </div>
+      <div class="gp-status-row">
+        <span id="mods-status-text" class="gp-status">Nenhum mod importado</span>
+        <button id="mods-btn-import" type="button" class="btn small primary">Importar Pasta de Mod</button>
+        <input id="mods-dir-picker" type="file" webkitdirectory directory multiple hidden />
+      </div>
+      <div id="mods-list-box" style="max-height:260px;overflow-y:auto;margin:10px 0;"></div>
+      <div class="gp-modal-footer">
+        <button id="mods-btn-done" type="button" class="btn primary">Concluir</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="hm2_mods.js?v=7"></script>
   <script src="hm2_gamepad.js?v=6"></script>
-  <script src="hm2_web.js?v=6"></script>
+  <script src="hm2_web.js?v=7"></script>
 </body>
 </html>

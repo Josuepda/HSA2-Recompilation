@@ -800,6 +800,9 @@ void hm2_rt_call(Hm2CpuState *cpu, uint32_t target_va) {
         hm2_rt_dispatch_thunk(cpu, target_va);
         return;
     }
+    if (__builtin_expect(g_hm2_mod_hook_count != 0u, 0)) {
+        if (hm2_mod_dispatch_hook(cpu, target_va)) return;
+    }
     if (__builtin_expect(target_va < 0x00400000u, 0)) {
         uint32_t ret_va = hm2_r32(cpu, cpu->esp);
         static int s_bad_call_logs = 0;

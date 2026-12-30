@@ -1849,7 +1849,195 @@ EM_JS(void, hm2_js_worker_present_frame, (void), {
 });
 #endif
 
+/* ============================================================================
+ * Mod SDK v2.0 2D HUD & 3D Entity Overlay Queue (WebGL 2.0)
+ * ============================================================================ */
+#define HM2_WASM_MOD_MAX_RECTS 512
+#define HM2_WASM_MOD_MAX_TEXTS 256
+#define HM2_WASM_MOD_MAX_3D    32
+
+typedef struct Hm2ModRectCmd {
+    float x, y, w, h;
+    uint32_t rgba;
+} Hm2ModRectCmd;
+
+typedef struct Hm2ModTextCmd {
+    float x, y, px;
+    uint32_t rgba;
+    uint32_t style_flags;
+    char text[128];
+} Hm2ModTextCmd;
+
+typedef struct Hm2Mod3dCmd {
+    bool is_avatar;
+    float pos[3];
+    float yaw;
+    uint32_t flags_or_type;
+    char label[64];
+} Hm2Mod3dCmd;
+
+static Hm2ModRectCmd g_mod_rects[HM2_WASM_MOD_MAX_RECTS];
+static int           g_mod_rect_count = 0;
+static Hm2ModTextCmd g_mod_texts[HM2_WASM_MOD_MAX_TEXTS];
+static int           g_mod_text_count = 0;
+static Hm2Mod3dCmd   g_mod_3ds[HM2_WASM_MOD_MAX_3D];
+static int           g_mod_3d_count   = 0;
+
+/* Compact 5x7 ASCII bitmap font (32..95) for dependency-free WebGL2 HUD text */
+static const uint8_t k_font5x7[64][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00}, {0x14,0x7F,0x14,0x7F,0x14},
+    {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62}, {0x36,0x49,0x55,0x22,0x50}, {0x00,0x05,0x03,0x00,0x00},
+    {0x00,0x1C,0x22,0x41,0x00}, {0x00,0x41,0x22,0x1C,0x00}, {0x14,0x08,0x3E,0x08,0x14}, {0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00}, {0x20,0x10,0x08,0x04,0x02},
+    {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
+    {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00}, {0x00,0x56,0x36,0x00,0x00},
+    {0x08,0x14,0x22,0x41,0x00}, {0x14,0x14,0x14,0x14,0x14}, {0x00,0x41,0x22,0x14,0x08}, {0x02,0x01,0x51,0x09,0x06},
+    {0x32,0x49,0x79,0x41,0x3E}, {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01}, {0x3E,0x41,0x49,0x49,0x7A},
+    {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00}, {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41},
+    {0x7F,0x40,0x40,0x40,0x40}, {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46}, {0x46,0x49,0x49,0x49,0x31},
+    {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F}, {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F},
+    {0x63,0x14,0x08,0x14,0x63}, {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}, {0x00,0x7F,0x41,0x41,0x00},
+    {0x02,0x04,0x08,0x10,0x20}, {0x00,0x41,0x41,0x7F,0x00}, {0x04,0x02,0x01,0x02,0x04}, {0x40,0x40,0x40,0x40,0x40}
+};
+
+void hm2_gl1_mod_queue_rect(float x, float y, float w, float h, uint32_t rgba) {
+    if (g_mod_rect_count >= HM2_WASM_MOD_MAX_RECTS) return;
+    Hm2ModRectCmd *r = &g_mod_rects[g_mod_rect_count++];
+    r->x = x; r->y = y; r->w = w; r->h = h; r->rgba = rgba;
+}
+
+void hm2_gl1_mod_queue_text_styled(float x, float y, float px, uint32_t rgba, uint32_t style_flags, const char *utf8) {
+    if (!utf8 || !utf8[0] || g_mod_text_count >= HM2_WASM_MOD_MAX_TEXTS) return;
+    Hm2ModTextCmd *t = &g_mod_texts[g_mod_text_count++];
+    t->x = x; t->y = y; t->px = px; t->rgba = rgba; t->style_flags = style_flags;
+    snprintf(t->text, sizeof(t->text), "%s", utf8);
+}
+
+void hm2_gl1_mod_queue_text(float x, float y, float px, uint32_t rgba, const char *utf8) {
+    hm2_gl1_mod_queue_text_styled(x, y, px, rgba, 0u, utf8);
+}
+
+void hm2_gl1_mod_queue_avatar_3d(const float pos[3], float yaw_rad, uint32_t flags, const char *label) {
+    if (!pos || g_mod_3d_count >= HM2_WASM_MOD_MAX_3D) return;
+    Hm2Mod3dCmd *c = &g_mod_3ds[g_mod_3d_count++];
+    c->is_avatar = true;
+    memcpy(c->pos, pos, 12);
+    c->yaw = yaw_rad;
+    c->flags_or_type = flags;
+    snprintf(c->label, sizeof(c->label), "%s", label ? label : "");
+}
+
+void hm2_gl1_mod_queue_item_3d(const float pos[3], uint32_t item_type, const char *label) {
+    if (!pos || g_mod_3d_count >= HM2_WASM_MOD_MAX_3D) return;
+    Hm2Mod3dCmd *c = &g_mod_3ds[g_mod_3d_count++];
+    c->is_avatar = false;
+    memcpy(c->pos, pos, 12);
+    c->yaw = 0.0f;
+    c->flags_or_type = item_type;
+    snprintf(c->label, sizeof(c->label), "%s", label ? label : "");
+}
+
+static void draw_mod_quad_2d(float x, float y, float w, float h, uint32_t rgba) {
+    float a = (float)((rgba >> 24) & 0xFFu) / 255.0f;
+    float b = (float)((rgba >> 16) & 0xFFu) / 255.0f;
+    float g = (float)((rgba >>  8) & 0xFFu) / 255.0f;
+    float r = (float)((rgba >>  0) & 0xFFu) / 255.0f;
+    hm2_gl1_color4f(r, g, b, a);
+    hm2_gl1_begin(0x0007u /* GL_QUADS */);
+    hm2_gl1_vertex3f(x,     y,     0.0f);
+    hm2_gl1_vertex3f(x + w, y,     0.0f);
+    hm2_gl1_vertex3f(x + w, y + h, 0.0f);
+    hm2_gl1_vertex3f(x,     y + h, 0.0f);
+    hm2_gl1_end();
+}
+
+void hm2_gl1_mod_flush_overlays(void) {
+    if (g_mod_rect_count == 0 && g_mod_text_count == 0 && g_mod_3d_count == 0) return;
+    FLUSH_IMM();
+
+    int w = g_gl1.fb_w > 0 ? g_gl1.fb_w : 1280;
+    int h = g_gl1.fb_h > 0 ? g_gl1.fb_h : 720;
+
+    bool prev_tex   = g_gl1.tex2d_enabled[0];
+    bool prev_depth = g_gl1.depth_test;
+    bool prev_cull  = g_gl1.cull_face;
+    bool prev_light = g_gl1.lighting;
+    bool prev_fog   = g_gl1.fog_enabled;
+    bool prev_blend = g_gl1.blend;
+    bool prev_alpha = g_gl1.alpha_test;
+    uint32_t prev_mm = g_gl1.matrix_mode;
+
+    hm2_gl1_disable(0x0DE1u /* GL_TEXTURE_2D */);
+    hm2_gl1_disable(0x0B71u /* GL_DEPTH_TEST */);
+    hm2_gl1_disable(0x0B44u /* GL_CULL_FACE */);
+    hm2_gl1_disable(0x0B50u /* GL_LIGHTING */);
+    hm2_gl1_disable(0x0B60u /* GL_FOG */);
+    hm2_gl1_disable(0x0BC0u /* GL_ALPHA_TEST */);
+    hm2_gl1_enable(0x0BE2u  /* GL_BLEND */);
+    hm2_gl1_blend_func(0x0302u /* GL_SRC_ALPHA */, 0x0303u /* GL_ONE_MINUS_SRC_ALPHA */);
+    hm2_gl1_viewport(0, 0, w, h);
+
+    hm2_gl1_matrix_mode(0x1701u /* GL_PROJECTION */);
+    hm2_gl1_push_matrix();
+    hm2_gl1_load_identity();
+    hm2_gl1_ortho(0.0, (double)w, (double)h, 0.0, -1.0, 1.0);
+
+    hm2_gl1_matrix_mode(0x1700u /* GL_MODELVIEW */);
+    hm2_gl1_push_matrix();
+    hm2_gl1_load_identity();
+
+    for (int i = 0; i < g_mod_rect_count; ++i) {
+        draw_mod_quad_2d(g_mod_rects[i].x, g_mod_rects[i].y, g_mod_rects[i].w, g_mod_rects[i].h, g_mod_rects[i].rgba);
+    }
+
+    for (int i = 0; i < g_mod_text_count; ++i) {
+        const Hm2ModTextCmd *t = &g_mod_texts[i];
+        float scale = (t->px > 1.0f ? t->px : 14.0f) / 7.0f;
+        float cx = t->x;
+        bool bold = (t->style_flags & 1u) != 0u;
+        for (const char *p = t->text; *p; ++p) {
+            unsigned char ch = (unsigned char)*p;
+            if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 32);
+            if (ch >= 32 && ch < 96) {
+                const uint8_t *cols = k_font5x7[ch - 32];
+                for (int col = 0; col < 5; ++col) {
+                    uint8_t bits = cols[col];
+                    for (int row = 0; row < 7; ++row) {
+                        if (bits & (1u << row)) {
+                            draw_mod_quad_2d(cx + (float)col * scale, t->y + (float)row * scale,
+                                             scale * (bold ? 1.25f : 1.0f), scale, t->rgba);
+                        }
+                    }
+                }
+            }
+            cx += 6.0f * scale;
+        }
+    }
+
+    FLUSH_IMM();
+    hm2_gl1_pop_matrix();
+    hm2_gl1_matrix_mode(0x1701u /* GL_PROJECTION */);
+    hm2_gl1_pop_matrix();
+    hm2_gl1_matrix_mode(prev_mm);
+
+    if (prev_tex)   hm2_gl1_enable(0x0DE1u);
+    if (prev_depth) hm2_gl1_enable(0x0B71u);
+    if (prev_cull)  hm2_gl1_enable(0x0B44u);
+    if (prev_light) hm2_gl1_enable(0x0B50u);
+    if (prev_fog)   hm2_gl1_enable(0x0B60u);
+    if (prev_alpha) hm2_gl1_enable(0x0BC0u);
+    if (!prev_blend) hm2_gl1_disable(0x0BE2u);
+
+    g_mod_rect_count = 0;
+    g_mod_text_count = 0;
+    g_mod_3d_count   = 0;
+}
+
 void hm2_gl1_commit_frame(void) {
+    hm2_gl1_mod_flush_overlays();
     FLUSH_IMM();
 #ifdef __EMSCRIPTEN_PTHREADS__
     hm2_js_worker_present_frame();

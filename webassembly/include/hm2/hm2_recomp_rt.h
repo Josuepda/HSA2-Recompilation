@@ -209,6 +209,16 @@ void     hm2_rt_fallback_interp(Hm2CpuState *cpu, uint32_t ip, uint32_t entry_re
 uint32_t hm2_rt_invoke_stdcall_callback(Hm2CpuState *cpu, uint32_t fn_va, int argc, const uint32_t *args);
 uint32_t hm2_rt_invoke_thiscall(Hm2CpuState *cpu, uint32_t fn_va, uint32_t this_va, int argc, const uint32_t *args);
 void     hm2_mods_on_player_update(Hm2CpuState *cpu);
+
+/* Mod SDK v2.0: reversible runtime function hooks & memory patches */
+extern uint32_t g_hm2_mod_hook_count;
+bool     hm2_mod_register_fn_hook(uint32_t fn_va, void (*hook)(void *cpu, uint32_t fn_va, void *ud), void *ud);
+bool     hm2_mod_unregister_fn_hook(uint32_t fn_va);
+void     hm2_mod_call_original_fn(Hm2CpuState *cpu, uint32_t fn_va);
+bool     hm2_mod_dispatch_hook(Hm2CpuState *cpu, uint32_t fn_va);
+bool     hm2_mod_patch_memory(Hm2CpuState *cpu, uint32_t va, const void *bytes, uint32_t len);
+void     hm2_mod_revert_all_patches(uint8_t *mem_base);
+void     hm2_mod_hooks_reset(void);
 uint32_t hm2_rt_get_exe_entry_va(void);
 int      hm2_rt_run_full_game(Hm2CpuState *cpu);
 

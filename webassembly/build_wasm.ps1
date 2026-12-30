@@ -23,6 +23,7 @@ $CoreSources = @(
     "src\platform\hm2_platform_posix.c",
     "src\common\hm2_sha256.c",
     "src\common\hm2_config.c",
+    "src\common\hm2_mod_hooks.c",
     "src\vfs\hm2_vfs.c",
     "src\formats\hm2_formats.c",
     "src\i18n\hm2_i18n.c",
@@ -51,7 +52,7 @@ foreach ($s in $CoreSources) {
     $obj  = Join-Path $ObjDir "$base.o"
     $Objs += ($obj -replace '\\', '/')
     $BatLines += "echo [EMCC] $base.c"
-    $BatLines += "call emcc -std=gnu11 -O3 -pthread -DHM2_HAVE_PTHREADS=1 -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -I`"$Root\include`" -c `"$full`" -o `"$obj`" || exit /b 1"
+    $BatLines += "call emcc -std=gnu11 -O3 -pthread -fPIC -DHM2_HAVE_PTHREADS=1 -DHM2_WASM_MODS_DLOPEN=1 -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -I`"$Root\include`" -c `"$full`" -o `"$obj`" || exit /b 1"
 }
 
 $CoreBat = Join-Path $ObjDir "build_wasm_core.bat"
@@ -116,7 +117,7 @@ $LinkBat = Join-Path $ObjDir "build_wasm_link.bat"
     "call `"$EmsdkEnv`" >nul 2>&1",
     "if errorlevel 1 exit /b 1",
     "echo [LINK] hm2_recomp.js",
-    "call emcc -O3 -pthread `@`"$RspFile`" -o `"$OutJs`" -sPTHREAD_POOL_SIZE=12 -sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=1 -sOFFSCREENCANVASES_TO_PTHREAD=\`"\`" -sUSE_WEBGL2=1 -sFULL_ES3=1 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=640MB -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB -sFORCE_FILESYSTEM=1 -lidbfs.js -sASSERTIONS=0 -sGL_ASSERTIONS=0 -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,FS,IDBFS,callMain || exit /b 1"
+    "call emcc -O3 -pthread -sMAIN_MODULE=2 `@`"$RspFile`" -o `"$OutJs`" -sPTHREAD_POOL_SIZE=12 -sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=1 -sOFFSCREENCANVASES_TO_PTHREAD=\`"\`" -sUSE_WEBGL2=1 -sFULL_ES3=1 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=640MB -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB -sFORCE_FILESYSTEM=1 -lidbfs.js -sASSERTIONS=0 -sGL_ASSERTIONS=0 -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,FS,IDBFS,callMain || exit /b 1"
 ) -join "`r`n" | Set-Content -Path $LinkBat -Encoding ASCII
 
 Write-Host "[WASM] Linkando web/hm2_recomp.js + hm2_recomp.wasm..." -ForegroundColor Cyan

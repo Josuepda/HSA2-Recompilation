@@ -107,4 +107,12 @@ uint32_t hm2_gl1_get_live_texture_count(void);
 void     hm2_gl1_set_prof_timing(bool enable);
 void     hm2_gl1_consume_prof_stats(uint64_t *out_draws, uint64_t *out_verts, double *out_gl_ms);
 
+/* Mod SDK v2.0 2D HUD & 3D Entity Overlay Queue */
+void     hm2_gl1_mod_queue_rect(float x, float y, float w, float h, uint32_t rgba);
+void     hm2_gl1_mod_queue_text(float x, float y, float px, uint32_t rgba, const char *utf8);
+void     hm2_gl1_mod_queue_text_styled(float x, float y, float px, uint32_t rgba, uint32_t style_flags, const char *utf8);
+void     hm2_gl1_mod_queue_avatar_3d(const float pos[3], float yaw_rad, uint32_t flags, const char *label);
+void     hm2_gl1_mod_queue_item_3d(const float pos[3], uint32_t item_type, const char *label);
+void     hm2_gl1_mod_flush_overlays(void);
+
 #endif /* HM2_GL1_WEBGL2_H */
