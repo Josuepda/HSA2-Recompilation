@@ -10,7 +10,7 @@
 
 Static recompilation and **100% open-source (GPL-3.0-or-later)** runtime for *Hitman 2: Silent Assassin* targeting **Windows**, **Linux**, **WebAssembly**, and **Android (ARM64)**, with full support for physical **Xbox**, **PlayStation (DualShock / DualSense)**, and **Generic USB / Bluetooth HID** controllers across all platforms.
 
-**⚠️ WARNING — Steam Version NOT Supported:** This project **does NOT support the Steam version** of *Hitman 2: Silent Assassin* because its `hitman2.exe` uses **SteamStub DRM** (PE `.bind` section). Even with a legally purchased copy, the Steam executable cannot be launched through this runtime. For legal compliance, this project does not remove, unpack, or bypass DRM. Please use a **DRM-Free** edition (such as **GOG** or **Retail DRM-Free**). On desktop Linux, Steam owners can run their copy directly through the official Steam client with **Proton**.
+**⚠️ WARNING — Steam Version NOT Supported:** This project **does NOT support the Steam version** of *Hitman 2: Silent Assassin* because its `hitman2.exe` uses **SteamStub DRM** (PE `.bind` section). Even with a legally purchased copy, the Steam executable cannot be launched through this runtime. For legal compliance, this project does not remove, unpack, or bypass DRM. Please use a **DRM-Free** edition (such as **GOG** or **Retail DRM-Free**).
 
 > **AI-Assisted Development:** This project was developed with the assistance of **Google Antigravity** using **Artificial Intelligence**, with the **Neon**, **Argon**, and **Carbon** models.
 
