@@ -31,15 +31,6 @@ Static recompilation and **100% open-source (GPL-3.0-or-later)** runtime for *Hi
 
 ---
 
-## Available Packages (`packages/`)
-
-- **Android v1.0.1 (Direct APK):** [`packages/android/HSA2-Android-ARM64-release.apk`](packages/android/HSA2-Android-ARM64-release.apk)
-- **Linux (ZIP):** [`packages/linux/HSA2_Linux_OpenSource.zip`](packages/linux/HSA2_Linux_OpenSource.zip)
-- **Windows (ZIP):** [`packages/windows/HSA2_Windows_OpenSource.zip`](packages/windows/HSA2_Windows_OpenSource.zip)
-- **WebAssembly (ZIP):** [`packages/webassembly/HSA2_WebAssembly_OpenSource.zip`](packages/webassembly/HSA2_WebAssembly_OpenSource.zip)
-
----
-
 ## Controller (Gamepad) Support
 
 All platforms support **Xbox**, **PlayStation**, and **Generic HID Controllers** with:
