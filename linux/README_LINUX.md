@@ -2,6 +2,8 @@
 
 Versão adaptada nativamente para **Linux x86_64** a partir da base POSIX/C11 do projeto.
 
+> **⚠️ WARNING — Steam Version NOT Supported:** This Linux port **does NOT support the Steam version** because its `hitman2.exe` uses **SteamStub DRM** (PE `.bind` section). Please use a **DRM-Free** edition (such as **GOG** or **Retail DRM-Free**). On desktop Linux, Steam owners can run their copy through the official Steam client with **Proton**.
+
 ## Arquitetura do Port Linux
 
 - **Camada POSIX (`src/platform/hm2_platform_posix.c`)**: Arena virtual de 4 GB via `mmap`/`mprotect` com demand-paging por `SIGSEGV` (`src/bridge/hm2_arena_rt.c`), resolução de caminhos *case-insensitive*, `pthread` e `clock_gettime(CLOCK_MONOTONIC)`.

@@ -5,6 +5,8 @@ Este diretório (`Port Android C/`) refaz do zero o port móvel que antes usava 
 - **CPU MediaTek MT6833P** (Dimensity 700 / 6020 — 2× Cortex-A76 big + 6× Cortex-A55 LITTLE)
 - **GPU ARM Mali-G57 MC2** (arquitetura Valhall Tile-Based Rendering)
 
+> **⚠️ WARNING — Steam Version NOT Supported:** This Android port **does NOT support the Steam version** because its `hitman2.exe` uses **SteamStub DRM** (PE `.bind` section). For legal compliance, this project does not remove or bypass DRM. Please use a **DRM-Free** edition (such as **GOG** or **Retail DRM-Free**).
+
 ---
 
 ## Principais Melhorias vs. Port WebAssembly

@@ -4,6 +4,8 @@ Projeto de código aberto (**GNU GPLv3**) que realiza a recompilação estática
 
 > **AVISO LEGAL (BYOG — Bring Your Own Game):** Este repositório **NÃO inclui, NÃO empacota e NÃO redistribui** executáveis, modelos, texturas, áudios ou quaisquer dados proprietários do jogo original. O utilizador deve possuir uma cópia legítima de *Hitman 2: Silent Assassin* e copiar manualmente os arquivos originais para a subpasta `game_files/`.
 
+> **⚠️ WARNING — Steam Version NOT Supported:** This project **does NOT support the Steam version** due to **SteamStub DRM** (PE `.bind` section). Use a **DRM-Free** edition (e.g., **GOG** or **Retail DRM-Free**).
+
 ---
 
 ## Principais Funcionalidades Entregues
@@ -12,7 +14,7 @@ Projeto de código aberto (**GNU GPLv3**) que realiza a recompilação estática
    - Gerador estático `tools/recompiler/hm2_recomp_gen.py` baseado em `iced-x86` que analisa `hitman2.exe` e `RenderOpenGL.dll`, recupera **5.922 funções**, demangla os **679 símbolos C++ exportados**, mapeia as **336 classes `Z*_ClassInfo`** e emite código C11 auditável em `src/recomp/gen/`, com despacho nativo a **135–148+ FPS** em todas as 39 cenas da campanha.
 2. **Binários Nativos Windows x64 (`PE32+` 64-bit) e Compatibilidade Multi-Versão:**
    - `hm2_launcher.exe` e `hm2_recomp.exe` compilados nativamente para `x86_64` com Arena Virtual de 4 GB (`VirtualAlloc`) preservando compatibilidade binária com ponteiros de 32 bits internos da Glacier 1.
-   - **Pattern Scanning dinâmico** de assinaturas de bytes nos cabeçalhos/seções `.text` de `hitman2.exe` e `RenderOpenGL.dll` e validador multi-versão (`Retail 1.00 DRM-Free`, `Retail 1.01 Build 275`, `Retail 1.02 Build 277`, `Steam` e `GOG`), rejeitando apenas binários criptografados por DRM (`SecuROM`, `SafeDisc`, `SteamStub`) ou corrompidos.
+   - **Pattern Scanning dinâmico** de assinaturas de bytes nos cabeçalhos/seções `.text` de `hitman2.exe` e `RenderOpenGL.dll` e validador multi-versão para edições **DRM-Free** (`Retail 1.00 DRM-Free`, `Retail 1.01 Build 275`, `Retail 1.02 Build 277` e `GOG`), rejeitando binários protegidos por DRM (`SecuROM`, `SafeDisc`, `SteamStub`) ou corrompidos.
 3. **Três Backends Gráficos Modernos Selecionáveis no Launcher:**
    - **Direct3D 11** (`src/render/hm2_gfx_d3d11.c` — ~148 FPS)
    - **OpenGL 3.3+** (`src/render/hm2_gfx_opengl.c` — ~141 FPS)
