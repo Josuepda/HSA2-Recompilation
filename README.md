@@ -40,17 +40,6 @@ Static recompilation and **100% open-source (GPL-3.0-or-later)** runtime for *Hi
 
 ---
 
-## Update — Android v1.0.1 (Rebuilt Vulkan 1.1+ Support)
-
-The native **Vulkan 1.1+** backend for the Android port (`arm64-v8a`) has been rebuilt and stabilized for mobile GPUs (such as ARM Mali-G57 MC2):
-
-- **Winding and culling fix (`VK_FRONT_FACE_COUNTER_CLOCKWISE`):** fixed inverted backface culling under DPU pre-rotation, restoring terrain/ground, skybox, 2D menus/HUD, interior walls, and character faces.
-- **Transitions and loading screens:** added support for `glClear`-only frames (eliminating frozen white screens between cutscenes and levels) and culling state protection in `glDrawPixels`.
-- **Immutable descriptors and deferred texture retirement:** shared dynamic UBO (up to 16,384 draws/frame), immutable `VkDescriptorSet` per sampler combination without mid-frame `vkDeviceWaitIdle`, and a `VkFence`-synchronized disposal queue.
-- **Swapchain and Android lifecycle:** clean `surfaceDestroyed`/`surfaceCreated` handling, proper `VK_SUBOPTIMAL_KHR` handling without illegal semaphore reuse, per-swapchain-image semaphores, and enlarged ring buffers (`262,144` vertices / `524,288` indices) without corrupted fallback on indexed draws.
-
----
-
 ## Controller (Gamepad) Support
 
 All platforms support **Xbox**, **PlayStation**, and **Generic HID Controllers** with:
